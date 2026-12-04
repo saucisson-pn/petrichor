@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
+    "test": "node --test src/i18n/index.test.ts",
     "i18n:check": "node scripts/check-i18n.mjs",
     "build": "tsc --noEmit && vite build"
   },

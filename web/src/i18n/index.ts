@@ -1,5 +1,5 @@
-import en from "./en.json";
-import fr from "./fr.json";
+import en from "./en.json" with { type: "json" };
+import fr from "./fr.json" with { type: "json" };
 
 // English is the default locale; French is the second locale. Every new
 // UI string lands here through the i18n gate with a stable English message

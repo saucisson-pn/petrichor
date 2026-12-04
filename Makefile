@@ -49,10 +49,11 @@ imports: ## Verify the onion layer contract (import-linter, ADR-0002).
 test: ## Run the test suite with branch coverage (ADR-0004).
 	$(UV) run pytest
 
-web-check: ## Web front gates: locked install, strict typecheck, i18n completeness, build.
+web-check: ## Web front gates: locked install, strict typecheck, i18n completeness, unit tests, build.
 	cd web && npm ci --no-audit --no-fund
 	cd web && npm run typecheck
 	cd web && npm run i18n:check
+	cd web && npm test
 	cd web && npm run build
 
 check: english-only adr-sequence lint gate-format typecheck imports test ## Full quality gate: run before reporting work.

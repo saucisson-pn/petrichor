@@ -83,6 +83,9 @@ jobs:
       - name: i18n completeness gate
         run: npm run i18n:check
 
+      - name: Unit tests (node --test)
+        run: npm test
+
       - name: Build (served by the API under /ui/)
         run: npm run build
 
