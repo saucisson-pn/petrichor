@@ -6,7 +6,7 @@
   "description": "Petrichor workshop front: React 18 + TypeScript + Vite + Tailwind, built and served by the API under /ui/.",
   "scripts": {
     "dev": "vite",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
     "i18n:check": "node scripts/check-i18n.mjs",
     "build": "tsc --noEmit && vite build"
   },
@@ -15,6 +15,7 @@
     "react-dom": "18.3.1"
   },
   "devDependencies": {
+    "@types/node": "22.10.1",
     "@types/react": "18.3.12",
     "@types/react-dom": "18.3.1",
     "@vitejs/plugin-react": "4.3.4",

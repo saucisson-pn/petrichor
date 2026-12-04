@@ -1,5 +1,6 @@
 import { useTranslation } from "./i18n";
 
+/** Root component: the shell the workshop zones mount into (M7). */
 export function App() {
   const { t } = useTranslation();
   return (
