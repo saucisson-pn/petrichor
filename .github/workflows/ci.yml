@@ -60,6 +60,35 @@ jobs:
       - name: Tests with branch coverage
         run: uv run pytest
 
+  web:
+    name: web gates
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Install the locked web graph
+        run: npm ci --no-audit --no-fund
+
+      - name: TypeScript strict
+        run: npm run typecheck
+
+      - name: i18n completeness gate
+        run: npm run i18n:check
+
+      - name: Unit tests (node --test)
+        run: npm test
+
+      - name: Build (served by the API under /ui/)
+        run: npm run build
+
   security:
     name: security gates
     runs-on: ubuntu-latest
