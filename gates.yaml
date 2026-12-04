@@ -51,8 +51,11 @@ gates:
   - id: n2-license-node
     flavor: react
     enabled: false
-    reason: The React front lands with RB-03 (issue #3); the flavor
-      activates together with its package-lock.json (ADR-0012).
+    reason: The React front landed with RB-03 (issue #3) and
+      web/package-lock.json exists, but the flavor script is not shipped
+      by the pinned saucisson-gabarit package (escalated as
+      saucisson-pn/gabarit#117); activates when the package ships it
+      (ADR-0012).
   - id: platform-pin-verify
     flavor: python
     enabled: false

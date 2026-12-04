@@ -39,3 +39,7 @@ htmlcov/
 # Windows NTFS alternate-data-stream artifacts, never tracked
 # (zone identifiers ride along file copies from Windows checkouts).
 *Zone.Identifier
+
+# Web front (RB-03)
+web/node_modules/
+web/dist/

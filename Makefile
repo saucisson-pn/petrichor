@@ -9,9 +9,9 @@ GABARIT := $(UV) run gabarit
 DAY_TAG := daily-$(shell date +%F)
 
 .DEFAULT_GOAL := help
-.PHONY: help install lint format typecheck imports test check english-only adr-sequence \
-        audit-cards labels day-start review merge-pr sync-main verify-protection \
-        probe-merge night day clean
+.PHONY: help install lint format typecheck imports test check web-check english-only \
+        adr-sequence audit-cards labels day-start review merge-pr sync-main \
+        verify-protection probe-merge night day clean
 
 help: ## List available targets with their description.
 	@grep --extended-regexp '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -48,6 +48,12 @@ imports: ## Verify the onion layer contract (import-linter, ADR-0002).
 
 test: ## Run the test suite with branch coverage (ADR-0004).
 	$(UV) run pytest
+
+web-check: ## Web front gates: locked install, strict typecheck, i18n completeness, build.
+	cd web && npm ci --no-audit --no-fund
+	cd web && npm run typecheck
+	cd web && npm run i18n:check
+	cd web && npm run build
 
 check: english-only adr-sequence lint gate-format typecheck imports test ## Full quality gate: run before reporting work.
 
