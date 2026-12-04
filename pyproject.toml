@@ -14,8 +14,128 @@ dependencies = [
     "saucisson-gabarit==0.1.0",
 ]
 
+[build-system]
+requires = ["hatchling>=1.33.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# ADR-0001: the product package lives in src/petrichor.
+packages = ["src/petrichor"]
+
 [dependency-groups]
 dev = [
+    "import-linter>=2.17",
+    "mypy>=2.4",
     "pre-commit>=4.2",
+    "pytest>=8.4",
+    "pytest-cov>=7.0",
     "ruff>=0.17.6",
+]
+
+# ---------------------------------------------------------------------------
+# Ruff: linting, formatting and the mechanically-enforced style contract.
+# Product-targeted from the first product commit (RB-02): the gates scan
+# src/ and tests/, not a template tool tree.
+# ---------------------------------------------------------------------------
+[tool.ruff]
+target-version = "py315"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "B",     # flake8-bugbear: likely bugs
+    "C4",    # flake8-comprehensions
+    "C90",   # mccabe: cyclomatic complexity <= 10
+    "D",     # pydocstyle: docstrings on public API
+    "E",     # pycodestyle errors
+    "F",     # pyflakes
+    "I",     # isort: import sorting
+    "N",     # pep8-naming
+    "PL",    # pylint subset (PLR2004: no magic values)
+    "PTH",   # use pathlib, not os.path
+    "RET",   # flake8-return
+    "RUF",   # ruff-specific rules
+    "S",     # flake8-bandit subset: security (ADR-0004)
+    "SIM",   # flake8-simplify
+    "T",     # flake8-print: no print() in library code
+    "TC",    # type-checking-only imports
+    "TID",   # banned relative imports
+    "UP",    # pyupgrade: modern syntax
+    "W",     # pycodestyle warnings
+    "ANN",   # annotations everywhere (ADR-0003)
+    "BLE",   # no blind except
+]
+ignore = [
+    "ANN401", # Any is allowed in typing-only overrides documented per ADR-0003.
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 8
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+# CLI entry points legitimately write to stdout (ADR-0003).
+"src/petrichor/main.py" = ["T201"]
+"tests/*" = [
+    "S101",     # asserts are the point of tests
+    "D",        # docstrings optional in tests
+    "PLR2004",  # magic values are fine in test scenarios
+]
+
+[tool.ruff.format]
+quote-style = "double"
+
+# ---------------------------------------------------------------------------
+# mypy: strict typing (ADR-0003), over the product tree.
+# ---------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.15"
+strict = true
+disallow_any_generics = true
+disallow_any_explicit = true
+warn_return_any = true
+warn_unreachable = true
+
+# ---------------------------------------------------------------------------
+# import-linter: the onion dependency rule, verified mechanically (ADR-0002).
+# ---------------------------------------------------------------------------
+[tool.importlinter]
+root_packages = ["petrichor"]
+
+[[tool.importlinter.contracts]]
+name = "Onion layers - dependencies point inward only"
+type = "layers"
+layers = [
+    "petrichor.main",
+    "petrichor.infrastructure",
+    "petrichor.services",
+    "petrichor.models",
+]
+
+# ---------------------------------------------------------------------------
+# pytest and coverage (ADR-0004). The --cov-fail-under floor is wired into
+# CI at RB-04 from the baseline measured at RB-18, and ratchets only
+# upward - never lowered to pass.
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers --cov=petrichor --cov-branch --cov-report=term-missing"
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+branch = true
+source = ["petrichor"]
+
+[tool.coverage.report]
+show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "@overload",
 ]

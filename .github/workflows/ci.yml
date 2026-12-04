@@ -19,6 +19,7 @@ jobs:
 
       - name: Root inventory (allowed-root.txt, ADR-0012)
         run: |
+          set -euo pipefail
           git ls-files | cut -d/ -f1 | sort -u > "$RUNNER_TEMP/actual-root.txt"
           grep -v '^#' allowed-root.txt | grep -v '^[[:space:]]*$' | sort -u \
             > "$RUNNER_TEMP/allowed-root.txt"
