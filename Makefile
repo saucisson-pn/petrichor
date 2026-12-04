@@ -9,8 +9,9 @@ GABARIT := $(UV) run gabarit
 DAY_TAG := daily-$(shell date +%F)
 
 .DEFAULT_GOAL := help
-.PHONY: help install english-only adr-sequence audit-cards labels day-start \
-        review merge-pr sync-main verify-protection probe-merge night day clean
+.PHONY: help install lint format typecheck imports test check english-only adr-sequence \
+        audit-cards labels day-start review merge-pr sync-main verify-protection \
+        probe-merge night day clean
 
 help: ## List available targets with their description.
 	@grep --extended-regexp '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -33,7 +34,25 @@ audit-cards: ## List the card-less changes on daily since the morning restore po
 labels: ## Create the protocol labels on GitHub when missing (gh).
 	$(GABARIT) labels
 
-check: english-only adr-sequence ## Quality gate of the seed; the product chain lands with RB-04 (M1).
+lint: ## Lint the product tree (Ruff, ADR-0002/0004).
+	$(UV) run ruff check .
+
+format: ## Format every file in place (Ruff).
+	$(UV) run ruff format .
+
+typecheck: ## Run the strict type checker over the product tree (mypy, ADR-0003).
+	$(UV) run mypy src tests
+
+imports: ## Verify the onion layer contract (import-linter, ADR-0002).
+	$(UV) run lint-imports
+
+test: ## Run the test suite with branch coverage (ADR-0004).
+	$(UV) run pytest
+
+check: english-only adr-sequence lint gate-format typecheck imports test ## Full quality gate: run before reporting work.
+
+gate-format: ## Fail if any file is not ruff-formatted (CI front).
+	$(UV) run ruff format --check .
 
 day-start: ## Tag the morning restore point on `daily` (docs/protocol.md).
 	git tag "$(DAY_TAG)"

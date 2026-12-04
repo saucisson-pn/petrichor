@@ -45,6 +45,21 @@ jobs:
       - name: ADR sequence gate
         run: uv run gabarit adr-sequence
 
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Format check (ruff)
+        run: uv run ruff format --check .
+
+      - name: Typecheck (mypy strict)
+        run: uv run mypy src tests
+
+      - name: Onion contract (import-linter)
+        run: uv run lint-imports
+
+      - name: Tests with branch coverage
+        run: uv run pytest
+
   security:
     name: security gates
     runs-on: ubuntu-latest

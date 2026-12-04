@@ -4,7 +4,7 @@
 # exit code changes nothing, the hook sees make's own.
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.4
+    rev: v0.17.6
     hooks:
       - id: ruff
         args: [--fix]
