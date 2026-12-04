@@ -20,4 +20,5 @@ gates.yaml
 license-allowlist.txt
 pyproject.toml
 src
+tests
 uv.lock
