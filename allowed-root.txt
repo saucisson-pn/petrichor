@@ -16,9 +16,16 @@ README.md
 allowed-root.txt
 data
 docs
+eslint.config.js
 gates.yaml
 license-allowlist.txt
+package.json
+package-lock.json
 pyproject.toml
 src
 tests
+tsconfig.json
+tsconfig.node.json
 uv.lock
+vite.config.ts
+web
