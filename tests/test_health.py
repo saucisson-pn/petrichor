@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
 from petrichor.infrastructure.web.app import create_app
+from petrichor.main import resolve_bind
 from petrichor.services import health
 
 
@@ -77,3 +78,13 @@ def test_ui_build_is_served_under_ui_prefix(tmp_path: Path) -> None:
         assert b"petrichor" in body
     finally:
         server.close()
+
+
+def test_resolve_bind_reads_env_overrides() -> None:
+    """PETRICHOR_HOST/PETRICHOR_PORT override the named defaults (RB-06)."""
+    all_interfaces = "0.0.0.0"  # noqa: S104 - the container bind, asserted as data
+    assert resolve_bind({}) == ("127.0.0.1", 8080)
+    assert resolve_bind({"PETRICHOR_HOST": all_interfaces, "PETRICHOR_PORT": "9090"}) == (
+        all_interfaces,
+        9090,
+    )
