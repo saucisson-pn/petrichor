@@ -60,6 +60,14 @@ jobs:
       - name: Tests with branch coverage
         run: uv run pytest
 
+      - name: Node front (RB-03)
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run lint
+          npm run i18n:check
+          npm run build
+
   security:
     name: security gates
     runs-on: ubuntu-latest
