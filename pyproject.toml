@@ -12,6 +12,9 @@ dependencies = [
     # through the single `gabarit` CLI surface. Pinned exactly; Dependabot
     # owns the bumps (ADR-0013).
     "saucisson-gabarit==0.4.0",
+    # RB-02: the API framework (owner decision 2026-12-06, issue #2).
+    "fastapi>=0.128",
+    "uvicorn>=0.40",
 ]
 
 [build-system]
@@ -24,6 +27,7 @@ packages = ["src/petrichor"]
 
 [dependency-groups]
 dev = [
+    "httpx2>=2.0",
     "import-linter>=2.17",
     "mypy>=2.4",
     "pre-commit>=4.2",
