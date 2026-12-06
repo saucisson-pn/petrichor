@@ -1,30 +1,58 @@
-"""Contract harness for the state store (RB-05).
+"""Contract harness for the state store (RB-05/RB-07).
 
-Run against every backend; RB-07 adds PostgreSQL.
+Every backend must satisfy this contract: in-memory always, PostgreSQL
+when DATABASE_URL is set (CI provides a postgres service).
 """
 
+import os
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from sqlalchemy import create_engine, delete
 
 from petrichor.infrastructure.store.memory import InMemoryStore
+from petrichor.infrastructure.store.postgres import PostgresStore
+from petrichor.infrastructure.store.schema import review_verdicts
 from petrichor.models.verdict import AuthorName, PullRequestNumber, ReviewVerdict, VerdictKind
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Generator
+
+    from sqlalchemy.engine import Engine
 
     from petrichor.services.ports import ReviewVerdictStore
 
 BASE_TIME = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
+DATABASE_URL = os.environ.get("DATABASE_URL")
 
 
-@pytest.fixture(params=[InMemoryStore])
-def store(request: pytest.FixtureRequest) -> ReviewVerdictStore:
-    """Every store backend must satisfy this contract (add PostgreSQL in RB-07)."""
-    factory: Callable[[], ReviewVerdictStore] = request.param
-    return factory()
+@pytest.fixture(scope="session")
+def pg_engine() -> Generator[Engine | None]:
+    """One shared PostgreSQL engine for the run; None when DATABASE_URL is unset."""
+    if not DATABASE_URL:
+        yield None
+        return
+    engine = create_engine(DATABASE_URL)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(params=["memory", "postgres"])
+def store(
+    request: pytest.FixtureRequest, pg_engine: Engine | None
+) -> Generator[ReviewVerdictStore]:
+    """Build one backend per test, isolated (the PG table is truncated first)."""
+    if request.param == "memory":
+        yield InMemoryStore()
+        return
+    if pg_engine is None:
+        pytest.skip("DATABASE_URL not set: PostgreSQL backend not probed")
+    backend: ReviewVerdictStore = PostgresStore(engine=pg_engine)
+    with pg_engine.begin() as connection:
+        connection.execute(delete(review_verdicts))
+    yield backend
 
 
 def _verdict(pull_request_number: int = 1, created_at: datetime = BASE_TIME) -> ReviewVerdict:
@@ -48,8 +76,8 @@ def test_get_unknown_id_returns_none(store: ReviewVerdictStore) -> None:
     assert store.get_verdict(verdict_id=uuid.uuid4()) is None
 
 
-def test_list_filters_by_pr_and_orders_oldest_first(store: ReviewVerdictStore) -> None:
-    """Listing filters by pr number and returns verdicts oldest first."""
+def test_list_filters_by_pull_request_and_orders_oldest_first(store: ReviewVerdictStore) -> None:
+    """Listing filters by pull request number and returns verdicts oldest first."""
     first = store.save_verdict(verdict=_verdict(pull_request_number=7, created_at=BASE_TIME))
     second = store.save_verdict(
         verdict=_verdict(pull_request_number=8, created_at=BASE_TIME + timedelta(seconds=1))
