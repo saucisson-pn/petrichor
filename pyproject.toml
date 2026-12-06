@@ -12,6 +12,9 @@ dependencies = [
     # through the single `gabarit` CLI surface. Pinned exactly; Dependabot
     # owns the bumps (ADR-0013).
     "saucisson-gabarit==0.4.0",
+    # RB-02: the API framework (owner decision 2026-12-06, issue #2).
+    "fastapi>=0.128",
+    "uvicorn>=0.40",
 ]
 
 [build-system]
