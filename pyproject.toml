@@ -22,6 +22,8 @@ dependencies = [
     # RB-05: structured logging with named fields (house style, same as the
     # gabarit tooling itself).
     "structlog>=25.1",
+    # RB-07: the PostgreSQL driver for SQLAlchemy 2 (psycopg 3, binary wheels).
+    "psycopg[binary]>=3.2",
 ]
 
 [build-system]

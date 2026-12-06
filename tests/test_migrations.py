@@ -23,3 +23,4 @@ def test_upgrade_head_creates_review_verdicts(
     command.upgrade(config, "head")
     engine = create_engine(f"sqlite:///{database}")
     assert "review_verdicts" in inspect(engine).get_table_names()
+    engine.dispose()
