@@ -1,17 +1,27 @@
-# Deployment channels (ADR-0008 N3)
+# Deployment (RB-06 local, RB-08 daily)
 
-Deployment channels are an instance-level concern. The shared
-pattern (protected branches, merge-as-deploy, two-channel split,
-rollback expectations) has moved to the platform registry:
-`saucisson/platform`, consumed per instance through its
-`platform-lock.txt` under ADR-0010.
+Two channels, both instance-level:
 
-The template itself deploys nothing. An instance that reaches
-production writes its deployment decision in its own ADR (>= 0100)
-and takes the pattern from the registry at its pin, adapting only
-the adaptation boundary.
+- **Local development** — `docker compose up --build` brings up PostgreSQL
+  16 and the API (multi-stage `Dockerfile.api`: node build of `web/`, then
+  `python:3.15-slim` running `petrichor.main`). The API publishes on loopback
+  `127.0.0.1:8080` only: `https://127.0.0.1:8080/v1/health` answers
+  `{"status":"ok"}` and the built frontend is served under `/ui/` with no URL
+  gap. The store defaults to in-memory; set `DATABASE_URL` to use the compose
+  PostgreSQL. Verify end to end with:
 
-Rule N3 of `docs/engineering-rules.md` still governs the shape
-wherever it applies: a deployment is identified by the commit SHA
-it was built from, never by a mutable alias anyone can bump
-retroactively.
+  ```console
+  docker compose up --build --wait
+  curl --fail http://127.0.0.1:8080/v1/health
+  curl --fail http://127.0.0.1:8080/ui/ | grep -q '<div id="root">'
+  docker compose down
+  ```
+
+- **Daily deployment** — every green `daily` build deploys to
+  `https://petrichor.linard.fr` through CI over SSH (RB-08, issue #8); no
+  staging, no `main` deployment. The VPS reverse proxy routes the hostname to
+  the container's loopback port 8080. Deployment is identified by the commit
+  SHA it was built from (engineering-rules N3).
+
+The shared deployment pattern lives in `saucisson-pn/infrastructure` (the
+platform registry of ADR-0010); this instance adapts it at the boundary only.

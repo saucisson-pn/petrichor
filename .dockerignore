@@ -1,0 +1,12 @@
+.venv/
+node_modules/
+web/dist/
+.git/
+.review/
+.day/
+.night/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

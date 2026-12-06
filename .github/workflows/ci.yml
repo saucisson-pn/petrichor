@@ -68,6 +68,9 @@ jobs:
           npm run i18n:check
           npm run build
 
+      - name: Container build (RB-06)
+        run: docker build --file Dockerfile.api --tag petrichor-api:ci .
+
   security:
     name: security gates
     runs-on: ubuntu-latest
