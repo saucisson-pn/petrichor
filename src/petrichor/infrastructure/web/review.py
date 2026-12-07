@@ -23,9 +23,10 @@ MAX_PAGE = 200
 class ProblemJsonError(HTTPException):
     """An RFC 7807 problem+json error (handler registered on the app)."""
 
-    def __init__(self, *, status_code: int, detail: str) -> None:
-        """Carry the status and detail; rendered as problem+json by the handler."""
+    def __init__(self, *, status_code: int, detail: str, title: str = "Invalid request") -> None:
+        """Carry the status, detail and title; rendered as problem+json by the handler."""
         super().__init__(status_code=status_code, detail=detail)
+        self.title = title
 
 
 if TYPE_CHECKING:
@@ -83,7 +84,9 @@ def register_review_routes(router_target: APIRouter, *, store: ReviewVerdictStor
                 reason=ReasonText(payload.reason) if payload.reason is not None else None,
             )
         except RefusalRequiresReasonError as error:
-            raise ProblemJsonError(status_code=422, detail=str(error)) from error
+            raise ProblemJsonError(
+                status_code=422, detail=str(error), title="Invalid verdict"
+            ) from error
         return _to_out(verdict)
 
     @router_target.get("/review/verdicts")

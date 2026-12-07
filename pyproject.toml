@@ -28,6 +28,8 @@ dependencies = [
     # RB-07: pure-Python PostgreSQL driver for SQLAlchemy 2 (BSD-3-Clause,
     # inside license-allowlist.txt; psycopg is LGPL and outside the set).
     "pg8000>=1.31",
+    # RB-19: HTTP client for OIDC discovery/JWKS/token calls (BSD-3-Clause).
+    "httpx>=0.28",
 ]
 
 [build-system]
@@ -40,6 +42,9 @@ packages = ["src/petrichor"]
 
 [dependency-groups]
 dev = [
+    # RB-19: dev-only RSA keypair to sign test tokens (Apache-2.0); production
+    # RS256 verification is stdlib-only (ADR-0101).
+    "cryptography>=46.0",
     "import-linter>=2.17",
     "mypy>=2.4",
     "pre-commit>=4.2",
