@@ -1,0 +1,45 @@
+name: deploy-daily
+
+# RB-08: every green daily build deploys to petrichor.linard.fr. No staging,
+# no main deployment. The agent never runs SSH itself; CI SSHes with the
+# repository secrets. The job skips cleanly until the human sets the secrets.
+on:
+  push:
+    branches: [daily]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: deploy to petrichor.linard.fr
+    if: ${{ vars.VPS_HOST != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the SSH key (openssh format) and canary-check the connection
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          install -m 600 /dev/null "$RUNNER_TEMP/key"
+          printf '%s' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/key"
+          # Known pitfall: a libcrypto rejection of the secret (e.g. PuTTY/ssh2
+          # format) fails here, before any connection attempt.
+          ssh-keygen -y -f "$RUNNER_TEMP/key" > /dev/null
+          ssh-keyscan -t ed25519 "${{ vars.VPS_HOST }}" >> "$RUNNER_TEMP/known_hosts" 2>/dev/null || true
+          ssh -i "$RUNNER_TEMP/key" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            "deploy@${{ vars.VPS_HOST }}" 'echo canary-ok'
+
+      - name: Deploy the pushed daily head
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          install -m 600 /dev/null "$RUNNER_TEMP/key"
+          printf '%s' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/key"
+          ssh -i "$RUNNER_TEMP/key" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+            "deploy@${{ vars.VPS_HOST }}" \
+            "DEPLOY_REF=daily DEPLOY_SHA=${{ github.sha }} bash -s" < deploy/deploy.sh

@@ -17,11 +17,19 @@ Two channels, both instance-level:
   docker compose down
   ```
 
-- **Daily deployment** — every green `daily` build deploys to
-  `https://petrichor.linard.fr` through CI over SSH (RB-08, issue #8); no
-  staging, no `main` deployment. The VPS reverse proxy routes the hostname to
-  the container's loopback port 8080. Deployment is identified by the commit
-  SHA it was built from (engineering-rules N3).
+- **Daily deployment** — every push to `daily` runs
+  `.github/workflows/deploy.yml`: a canary SSH connection check (the key is
+  validated with `ssh-keygen -y` first — a libcrypto rejection of a non-openssh
+  secret is the known pitfall), then `deploy/deploy.sh` on the VPS as user
+  `deploy`, which checks out the pushed SHA and brings up
+  `docker-compose.prod.yml` (API on loopback 8080; PostgreSQL is the shared
+  `repo-postgres` on the host, per the issue #7 decision). No staging, no
+  `main` deployment; the deployment is identified by the commit SHA
+  (engineering-rules N3). The job needs the repository secrets
+  `SSH_PRIVATE_KEY` (openssh format) and the variable `VPS_HOST`, set by the
+  human; until then the job skips and CI stays green. The VPS-side nginx site
+  and stack layout come from `saucisson-pn/infrastructure` (issue opened there
+  2026-12-06).
 
 The shared platform decisions are tracked in `saucisson-pn/infrastructure`
 (the platform registry of ADR-0010 is still pending; owner decision
