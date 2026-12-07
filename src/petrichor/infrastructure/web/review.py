@@ -30,6 +30,10 @@ class ProblemJsonError(HTTPException):
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from fastapi import params
+
     from petrichor.services.ports import ReviewVerdictStore
 
 
@@ -68,10 +72,15 @@ def _to_out(verdict: ReviewVerdict) -> VerdictOut:
     )
 
 
-def register_review_routes(router_target: APIRouter, *, store: ReviewVerdictStore) -> None:
+def register_review_routes(
+    router_target: APIRouter,
+    *,
+    store: ReviewVerdictStore,
+    dependencies: Sequence[params.Depends] | None = None,
+) -> None:
     """Attach the review endpoints to the API router with the given store."""
 
-    @router_target.post("/review/verdicts", status_code=201)
+    @router_target.post("/review/verdicts", status_code=201, dependencies=list(dependencies or []))
     def post_verdict(payload: VerdictIn) -> VerdictOut:
         """Record one verdict; a refusal requires a reason (problem+json on 422)."""
         try:
@@ -89,7 +98,7 @@ def register_review_routes(router_target: APIRouter, *, store: ReviewVerdictStor
             ) from error
         return _to_out(verdict)
 
-    @router_target.get("/review/verdicts")
+    @router_target.get("/review/verdicts", dependencies=list(dependencies or []))
     def get_verdicts(
         pull_request_number: Annotated[int | None, Query(gt=0)] = None,
         limit: Annotated[int, Query(gt=0, le=MAX_PAGE)] = DEFAULT_PAGE,

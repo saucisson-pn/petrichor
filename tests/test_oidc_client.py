@@ -28,6 +28,7 @@ DISCOVERY = {
     "token_endpoint": "https://auth.example/oauth/v2/token",
     "jwks_uri": "https://auth.example/oauth/v2/keys",
     "end_session_endpoint": "https://auth.example/oauth/v2/logout",
+    "introspection_endpoint": "https://auth.example/oauth/v2/introspect",
 }
 
 

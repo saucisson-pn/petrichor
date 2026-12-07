@@ -37,6 +37,7 @@ DISCOVERY = {
     "token_endpoint": f"{ISSUER}/oauth/v2/token",
     "jwks_uri": f"{ISSUER}/oauth/v2/keys",
     "end_session_endpoint": f"{ISSUER}/oauth/v2/logout",
+    "introspection_endpoint": f"{ISSUER}/oauth/v2/introspect",
 }
 
 
