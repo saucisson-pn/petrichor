@@ -1,3 +1,10 @@
 {
-  "app.title": "Petrichor"
+  "app.title": "Petrichor",
+  "shell.loading": "Chargement…",
+  "shell.skip": "Aller au contenu",
+  "shell.error.title": "Une erreur est survenue",
+  "shell.error.retry": "Réessayer",
+  "shell.toast.dismiss": "Fermer la notification",
+  "notfound.title": "Page introuvable",
+  "notfound.body": "La page que vous cherchez n'existe pas."
 }
