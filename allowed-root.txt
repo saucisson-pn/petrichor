@@ -32,5 +32,6 @@ tests
 tsconfig.json
 tsconfig.node.json
 uv.lock
+vitest.config.ts
 vite.config.ts
 web

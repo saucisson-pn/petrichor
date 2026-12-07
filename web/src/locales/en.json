@@ -1,3 +1,10 @@
 {
-  "app.title": "Petrichor"
+  "app.title": "Petrichor",
+  "shell.loading": "Loading…",
+  "shell.skip": "Skip to content",
+  "shell.error.title": "Something went wrong",
+  "shell.error.retry": "Retry",
+  "shell.toast.dismiss": "Dismiss notification",
+  "notfound.title": "Page not found",
+  "notfound.body": "The page you are looking for does not exist."
 }
