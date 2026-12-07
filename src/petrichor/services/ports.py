@@ -68,3 +68,12 @@ class OidcProvider(Protocol):
         client_secret: ClientSecret,
     ) -> dict[str, object]:
         """Exchange the authorization code at the token endpoint."""
+
+    def introspect(
+        self,
+        *,
+        token: str,
+        client_id: ClientId,
+        client_secret: ClientSecret,
+    ) -> dict[str, object]:
+        """Introspect a token (PAT) at the issuer's introspection endpoint (RFC 7662)."""

@@ -12,6 +12,7 @@ from petrichor.models.auth import (
     CodeExchangeError,
     CodeVerifier,
     DiscoveryError,
+    IntrospectionError,
     IssuerUrl,
     RedirectUri,
 )
@@ -57,6 +58,7 @@ class OidcClient:
                         "token_endpoint",
                         "jwks_uri",
                         "end_session_endpoint",
+                        "introspection_endpoint",
                     )
                 }
             except (httpx.HTTPError, json.JSONDecodeError) as error:
@@ -104,3 +106,28 @@ class OidcClient:
             return cast("dict[str, object]", json.loads(response.text))
         except (httpx.HTTPError, json.JSONDecodeError) as error:
             raise CodeExchangeError(f"code exchange failed: {error}") from error
+
+    def introspect(
+        self,
+        *,
+        token: str,
+        client_id: ClientId,
+        client_secret: ClientSecret,
+    ) -> dict[str, object]:
+        """Introspect a token at the issuer's introspection endpoint (RFC 7662)."""
+        endpoint = self.discovery()["introspection_endpoint"]
+        try:
+            response = self._http.post(
+                endpoint,
+                data={
+                    "token": token,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                },
+            )
+            response.raise_for_status()
+            # Justification: untrusted external JSON; the active/sub fields are
+            # validated by the caller before use.
+            return cast("dict[str, object]", json.loads(response.text))
+        except (httpx.HTTPError, json.JSONDecodeError) as error:
+            raise IntrospectionError(f"introspection failed: {error}") from error

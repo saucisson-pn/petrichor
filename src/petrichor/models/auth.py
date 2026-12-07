@@ -1,6 +1,7 @@
 """Authentication domain types (RB-19/M3, ADR-0101): pure, deterministic."""
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, NewType
 
 if TYPE_CHECKING:
@@ -34,6 +35,9 @@ CodeVerifier = NewType("CodeVerifier", str)
 """The PKCE code verifier (RFC 7636), kept server-side only."""
 
 IdToken = NewType("IdToken", str)
+
+AccessToken = NewType("AccessToken", str)
+"""An OIDC access token (JWT), presented as a Bearer credential."""
 """A signed OIDC id_token (JWT), stored with the session for logout."""
 
 SESSION_COOKIE = "petrichor-session"
@@ -54,6 +58,31 @@ class WebSession:
     id_token: IdToken
 
 
+class CredentialKind(Enum):
+    """How a request was authenticated (closed set)."""
+
+    SESSION_COOKIE = "session-cookie"
+    BEARER_JWT = "bearer-jwt"
+    BEARER_PAT = "bearer-pat"
+    DEV_BYPASS = "dev-bypass"
+
+
+@dataclass(frozen=True)
+class Principal:
+    """The authenticated identity of one request."""
+
+    subject: Subject
+    via: CredentialKind
+
+
+REASON_MISSING_CREDENTIALS = "missing_credentials"
+REASON_INVALID_SESSION = "invalid_session"
+REASON_UNSUPPORTED_SCHEME = "unsupported_authorization_scheme"
+REASON_INVALID_BEARER_TOKEN = "invalid_bearer_token"  # noqa: S105 - reason slug, not a secret
+REASON_AUTH_NOT_CONFIGURED = "auth_not_configured"
+REASON_DEV_BYPASS_FORBIDDEN = "dev_bypass_forbidden"
+
+
 class AuthError(Exception):
     """Typed domain error of the auth services."""
 
@@ -68,3 +97,16 @@ class DiscoveryError(AuthError):
 
 class CodeExchangeError(AuthError):
     """The authorization code exchange failed."""
+
+
+class IntrospectionError(AuthError):
+    """The token introspection call failed."""
+
+
+class UnauthorizedError(AuthError):
+    """A request carried no acceptable credential; reason is a REASON_* constant."""
+
+    def __init__(self, *, reason: str, detail: str) -> None:
+        """Carry the machine-readable reason and the human detail."""
+        super().__init__(detail)
+        self.reason = reason
