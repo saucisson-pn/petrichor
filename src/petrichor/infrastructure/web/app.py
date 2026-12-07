@@ -60,7 +60,7 @@ def create_app(
 
     resolved_store = store if store is not None else _default_store()
     auth_disabled = os.environ.get(AUTH_DISABLED_ENV, "").lower() in ("1", "true")
-    if auth_disabled and os.environ.get(PETRICHOR_ENV_ENV) == PRODUCTION_ENV:
+    if auth_disabled and os.environ.get(PETRICHOR_ENV_ENV, "").lower() == PRODUCTION_ENV:
         raise RuntimeError(
             "AUTH_DISABLED=1 is the local-dev bypass and is refused when "
             f"{PETRICHOR_ENV_ENV}=production"
@@ -101,7 +101,12 @@ def create_app(
         """Render typed errors as RFC 7807 problem+json."""
         return JSONResponse(
             status_code=exc.status_code,
-            content={"type": "about:blank", "title": exc.title, "detail": exc.detail},
+            content={
+                "type": "about:blank",
+                "title": exc.title,
+                "detail": exc.detail,
+                **({"reason": exc.reason} if exc.reason else {}),
+            },
             media_type="application/problem+json",
         )
 

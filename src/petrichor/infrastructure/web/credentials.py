@@ -36,8 +36,9 @@ def make_require_principal(
             logger.debug("api_request.unauthorized", reason=error.reason)
             raise ProblemJsonError(
                 status_code=401,
-                detail=error.args[0] if error.args else "unauthorized",
+                detail=str(error),
                 title="Unauthorized",
+                reason=error.reason,
             ) from error
         logger.debug("api_request.authorized", subject=principal.subject, via=principal.via.value)
         return principal

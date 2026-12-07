@@ -149,10 +149,10 @@ class CredentialsService:
                 client_id=self._introspection_client_id,
                 client_secret=self._introspection_client_secret,
             )
-        except IntrospectionError:
+        except IntrospectionError as error:
             raise UnauthorizedError(
                 reason=REASON_INVALID_BEARER_TOKEN, detail="PAT introspection failed"
-            ) from None
+            ) from error
         if result.get("active") is not True:
             raise UnauthorizedError(reason=REASON_INVALID_BEARER_TOKEN, detail="PAT is not active")
         subject = result.get("sub") or result.get("username")

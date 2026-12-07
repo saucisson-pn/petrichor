@@ -23,10 +23,18 @@ MAX_PAGE = 200
 class ProblemJsonError(HTTPException):
     """An RFC 7807 problem+json error (handler registered on the app)."""
 
-    def __init__(self, *, status_code: int, detail: str, title: str = "Invalid request") -> None:
-        """Carry the status, detail and title; rendered as problem+json by the handler."""
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        detail: str,
+        title: str = "Invalid request",
+        reason: str | None = None,
+    ) -> None:
+        """Carry the status, detail, title and optional reason slug."""
         super().__init__(status_code=status_code, detail=detail)
         self.title = title
+        self.reason = reason
 
 
 if TYPE_CHECKING:

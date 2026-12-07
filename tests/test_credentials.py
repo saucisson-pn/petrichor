@@ -247,8 +247,8 @@ def _client(monkeypatch: pytest.MonkeyPatch, **env: str) -> httpx.AsyncClient:
     )
 
 
-def _get(client: httpx.AsyncClient, path: str, **kwargs: object) -> httpx.Response:
-    return asyncio.run(client.get(path, **kwargs))  # type: ignore[arg-type]
+def _get(client: httpx.AsyncClient, path: str) -> httpx.Response:
+    return asyncio.run(client.get(path))
 
 
 def test_api_401_problem_json_without_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -259,6 +259,7 @@ def test_api_401_problem_json_without_credentials(monkeypatch: pytest.MonkeyPatc
     assert response.status_code == 401
     assert response.headers["content-type"].startswith("application/problem+json")
     assert response.json()["title"] == "Unauthorized"
+    assert response.json()["reason"] == REASON_MISSING_CREDENTIALS
     assert any(
         entry["event"] == "api_request.unauthorized"
         and entry["reason"] == REASON_MISSING_CREDENTIALS

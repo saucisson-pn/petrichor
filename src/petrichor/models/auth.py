@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, NewType
+from typing import TYPE_CHECKING, Literal, NewType
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -35,10 +35,10 @@ CodeVerifier = NewType("CodeVerifier", str)
 """The PKCE code verifier (RFC 7636), kept server-side only."""
 
 IdToken = NewType("IdToken", str)
+"""A signed OIDC id_token (JWT), stored with the session for logout."""
 
 AccessToken = NewType("AccessToken", str)
 """An OIDC access token (JWT), presented as a Bearer credential."""
-"""A signed OIDC id_token (JWT), stored with the session for logout."""
 
 SESSION_COOKIE = "petrichor-session"
 """The applicative session cookie name (harmonized with the sibling apps)."""
@@ -75,12 +75,22 @@ class Principal:
     via: CredentialKind
 
 
-REASON_MISSING_CREDENTIALS = "missing_credentials"
-REASON_INVALID_SESSION = "invalid_session"
-REASON_UNSUPPORTED_SCHEME = "unsupported_authorization_scheme"
-REASON_INVALID_BEARER_TOKEN = "invalid_bearer_token"  # noqa: S105 - reason slug, not a secret
-REASON_AUTH_NOT_CONFIGURED = "auth_not_configured"
-REASON_DEV_BYPASS_FORBIDDEN = "dev_bypass_forbidden"
+ReasonSlug = Literal[
+    "missing_credentials",
+    "invalid_session",
+    "unsupported_authorization_scheme",
+    "invalid_bearer_token",
+    "auth_not_configured",
+    "dev_bypass_forbidden",
+]
+"""The closed set of rejection reason slugs."""
+
+REASON_MISSING_CREDENTIALS: ReasonSlug = "missing_credentials"
+REASON_INVALID_SESSION: ReasonSlug = "invalid_session"
+REASON_UNSUPPORTED_SCHEME: ReasonSlug = "unsupported_authorization_scheme"
+REASON_INVALID_BEARER_TOKEN: ReasonSlug = "invalid_bearer_token"  # noqa: S105 - reason slug, not a secret
+REASON_AUTH_NOT_CONFIGURED: ReasonSlug = "auth_not_configured"
+REASON_DEV_BYPASS_FORBIDDEN: ReasonSlug = "dev_bypass_forbidden"
 
 
 class AuthError(Exception):
@@ -106,7 +116,7 @@ class IntrospectionError(AuthError):
 class UnauthorizedError(AuthError):
     """A request carried no acceptable credential; reason is a REASON_* constant."""
 
-    def __init__(self, *, reason: str, detail: str) -> None:
+    def __init__(self, *, reason: ReasonSlug, detail: str) -> None:
         """Carry the machine-readable reason and the human detail."""
         super().__init__(detail)
         self.reason = reason
