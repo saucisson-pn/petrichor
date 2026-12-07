@@ -30,6 +30,16 @@ issue comment decided it.
 
 What remains unhandled, and why that is acceptable.
 
+## Proposed daily tests (RB-09)
+
+Every merged pull request carries the daily tests proposed for the human's
+`daily` -> `main` merges; their verdicts are recorded through the durable
+store and shown on the review panel (issue #22).
+
+- [ ] Proposed daily tests listed here (what the human should run/accept on
+      the deployed daily before the next `daily` -> `main` merge):
+
+
 ## Checklist
 
 - [ ] No constitutional file touched (or an ADR draft is included and
