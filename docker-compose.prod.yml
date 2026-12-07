@@ -1,0 +1,17 @@
+# RB-08 prod stack on the VPS: the API container only. PostgreSQL is shared:
+# the existing repo-postgres container publishes 5432 on the host, reached via
+# host.docker.internal (owner decision 2026-12-06, issue #7: share repo-postgres,
+# separate petrichor database inside it).
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      PETRICHOR_HOST: 0.0.0.0
+      DATABASE_URL: ${DATABASE_URL:?set in /srv/petrichor/.env, never committed}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

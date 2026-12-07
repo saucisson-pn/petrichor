@@ -57,7 +57,12 @@ The instance adaptations, each recorded once here:
    stores: the state store and the review-verdict store are contract-first
    with an in-memory implementation, PostgreSQL durable implementation at
    RB-07 (rebuild plan Rule 2).
-7. **Product-targeted gates.** The seed `make check` runs the
+7. **Deployment pipeline layout.** The deploy script lives in the top-level
+   `deploy/` directory (`deploy/deploy.sh`, self-contained, invoked from CI
+   over SSH as user `deploy` on the VPS); the top-level entry is declared in
+   `allowed-root.txt`. The VPS-side configuration (nginx site, stack layout)
+   is owned by the human through `saucisson-pn/infrastructure`.
+8. **Product-targeted gates.** The seed `make check` runs the
    template-level gates (english-only, adr-sequence); the product-targeted
    chain (ruff, mypy strict, import-linter, pytest with coverage floor over
    `src/petrichor`, react gates) is retargeted from the first product commit

@@ -16,7 +16,9 @@ Makefile
 README.md
 allowed-root.txt
 data
+deploy
 docs
+docker-compose.prod.yml
 docker-compose.yml
 Dockerfile.api
 eslint.config.js
