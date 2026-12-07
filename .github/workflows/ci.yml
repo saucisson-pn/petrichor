@@ -12,6 +12,23 @@ jobs:
   check:
     name: quality gate
     runs-on: ubuntu-latest
+    env:
+      # RB-07: the contract harness also runs against PostgreSQL.
+      DATABASE_URL: postgresql+pg8000://petrichor:petrichor@localhost:5432/petrichor
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: petrichor
+          POSTGRES_USER: petrichor
+          POSTGRES_PASSWORD: petrichor
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U petrichor -d petrichor"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -56,6 +73,9 @@ jobs:
 
       - name: Onion contract (import-linter)
         run: uv run lint-imports
+
+      - name: Apply store migrations (RB-05/RB-07)
+        run: uv run alembic -c src/petrichor/infrastructure/store/alembic.ini upgrade head
 
       - name: Tests with branch coverage
         run: uv run pytest

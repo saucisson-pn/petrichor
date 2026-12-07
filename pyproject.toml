@@ -22,6 +22,9 @@ dependencies = [
     # RB-05: structured logging with named fields (house style, same as the
     # gabarit tooling itself).
     "structlog>=25.1",
+    # RB-07: pure-Python PostgreSQL driver for SQLAlchemy 2 (BSD-3-Clause,
+    # inside license-allowlist.txt; psycopg is LGPL and outside the set).
+    "pg8000>=1.31",
 ]
 
 [build-system]

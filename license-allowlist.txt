@@ -8,6 +8,7 @@ bsd-2-clause
 bsd-3-clause
 isc
 mit
+mit-0
 mpl-2.0
 psf-2.0
 unlicense
