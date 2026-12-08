@@ -315,9 +315,7 @@ def test_the_mutant_table_is_pinned_and_unique() -> None:
     }
 
 
-@pytest.mark.parametrize(
-    "name,target,attr,value,canary", MUTANTS, ids=[m[0] for m in MUTANTS]
-)
+@pytest.mark.parametrize("name,target,attr,value,canary", MUTANTS, ids=[m[0] for m in MUTANTS])
 def test_every_mutant_is_killed_and_every_canary_is_alive(
     name: str, target: Any, attr: str, value: Any, canary: Canary
 ) -> None:
