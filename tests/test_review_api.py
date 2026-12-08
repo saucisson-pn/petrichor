@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import os
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -20,8 +21,19 @@ if TYPE_CHECKING:
 
 @pytest.fixture
 def api_port() -> Generator[int]:
-    """Serve the app with an isolated in-memory store on an ephemeral port."""
+    """Serve the app with an isolated in-memory store on an ephemeral port.
+
+    AUTH_DISABLED=1 exercises the RB-20 local-dev bypass so these RB-09 tests
+    keep testing the verdict surface, not the credentials middleware (covered
+    by tests/test_credentials.py).
+    """
+    previous = os.environ.get("AUTH_DISABLED")
+    os.environ["AUTH_DISABLED"] = "1"
     app: FastAPI = create_app(store=create_in_memory_store())
+    if previous is None:
+        del os.environ["AUTH_DISABLED"]
+    else:
+        os.environ["AUTH_DISABLED"] = previous
     config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)

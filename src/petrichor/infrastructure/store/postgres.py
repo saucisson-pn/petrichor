@@ -1,13 +1,14 @@
-"""PostgreSQL implementation of the state-store contract (RB-07)."""
+"""PostgreSQL implementation of the state-store contract (RB-07/RB-19)."""
 
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlparse
 
-from sqlalchemy import RowMapping, create_engine, insert, select
+from sqlalchemy import RowMapping, create_engine, delete, insert, select
 
-from petrichor.infrastructure.store.schema import review_verdicts
+from petrichor.infrastructure.store.schema import review_verdicts, sessions
+from petrichor.models.auth import IdToken, SessionId, Subject, WebSession
 from petrichor.models.verdict import (
     AuthorName,
     PullRequestNumber,
@@ -16,13 +17,12 @@ from petrichor.models.verdict import (
     VerdictKind,
 )
 
-ALLOWED_SCHEMES = ("postgresql", "postgresql+pg8000")
-
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
     from petrichor.models.primitives import DatabaseUrl
-    from petrichor.services.ports import ReviewVerdictStore
+
+ALLOWED_SCHEMES = ("postgresql", "postgresql+pg8000")
 
 
 def _row_to_verdict(mapping: RowMapping) -> ReviewVerdict:
@@ -86,8 +86,48 @@ class PostgresStore:
             ).first()
         return _row_to_verdict(row._mapping) if row is not None else None
 
+    def save_session(self, *, session: WebSession) -> WebSession:
+        """Insert one session."""
+        with self._engine.begin() as connection:
+            connection.execute(
+                insert(sessions).values(
+                    session_id=str(session.session_id),
+                    subject=session.subject,
+                    created_at=session.created_at,
+                    expires_at=session.expires_at,
+                    id_token=session.id_token,
+                )
+            )
+        return session
 
-def create_postgres_store(*, database_url: DatabaseUrl) -> ReviewVerdictStore:
+    def get_session(self, *, session_id: SessionId, now: datetime) -> WebSession | None:
+        """Fetch a live session by id, or None."""
+        with self._engine.connect() as connection:
+            row = connection.execute(
+                select(sessions).where(
+                    sessions.c.session_id == str(session_id),
+                    sessions.c.expires_at > now,
+                )
+            ).first()
+        if row is None:
+            return None
+        return WebSession(
+            session_id=SessionId(str(row._mapping["session_id"])),
+            subject=Subject(str(row._mapping["subject"])),
+            # Justification: pg8000 returns tz-aware datetimes for DateTime(timezone=True)
+            # columns; the cast only reasserts the driver contract.
+            created_at=cast("datetime", row._mapping["created_at"]),
+            expires_at=cast("datetime", row._mapping["expires_at"]),
+            id_token=IdToken(str(row._mapping["id_token"])),
+        )
+
+    def delete_session(self, *, session_id: SessionId) -> None:
+        """Destroy one session."""
+        with self._engine.begin() as connection:
+            connection.execute(delete(sessions).where(sessions.c.session_id == str(session_id)))
+
+
+def create_postgres_store(*, database_url: DatabaseUrl) -> PostgresStore:
     """Build the PostgreSQL store from a validated database URL."""
     parsed = urlparse(database_url)
     if parsed.scheme not in ALLOWED_SCHEMES:
