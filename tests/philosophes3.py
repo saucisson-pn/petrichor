@@ -1,10 +1,10 @@
-```The Philosophes-3 P/T net of the mockup (data/reference/ui-mockup/philosophes-3.tsx).
+"""The Philosophes-3 P/T net of the mockup (data/reference/ui-mockup/philosophes-3.tsx).
 
 Twelve places (`think_i`, `hasL_i`, `eat_i`, `fork_i`), nine
 transitions (`takeL_i`, `takeR_i`, `rel_i`) and thirty arcs, exactly
 as drawn in the mockup. Philosopher `i` takes its left fork `fork_i`,
 then its right fork `fork_{i+1}` (mod 3), eats, and releases both.
-```
+"""
 
 from petrichor.models.petri_canonical import CanonicalModel, build_canonical_model
 
@@ -12,12 +12,12 @@ PHILOSOPHER_COUNT = 3
 
 
 def _right_fork(*, index: int) -> int:
-    ``The right fork of philosopher ``index``: the next one around the table.``
+    """The right fork of philosopher ``index``: the next one around the table."""
     return index % PHILOSOPHER_COUNT + 1
 
 
 def philosophes3_payload() -> dict[str, object]:
-    ``The Philosophes-3 net as a raw ``petri+json`` document.``
+    """The Philosophes-3 net as a raw ``petri+json`` document."""
     places: list[dict[str, object]] = []
     transitions: list[dict[str, object]] = []
     arcs: list[dict[str, object]] = []
@@ -86,5 +86,5 @@ def philosophes3_payload() -> dict[str, object]:
 
 
 def build_philosophes3() -> CanonicalModel:
-    ``The Philosophes-3 net as a validated canonical model, hash stamped.``
+    """The Philosophes-3 net as a validated canonical model, hash stamped."""
     return build_canonical_model(payload=philosophes3_payload())
