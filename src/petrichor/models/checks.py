@@ -2,8 +2,9 @@
 
 One endpoint per check family, never polymorphic: a ``kind`` pattern must
 belong to the family of the endpoint, otherwise the request is rejected,
-never reinterpreted (spec §12.1; the 422 wiring lands with RB-17). The
-patterns per family are the closed sets of the HAZOP catalogue (spec §14.1)
+never reinterpreted (spec §12.1; the typed 422 problem of RB-17 renders the
+rejection as ``pattern_not_in_family``). The patterns per family are the
+closed sets of the HAZOP catalogue (spec §14.1)
 mapped to the MCC examinations (spec §17.3).
 
 Pure domain, no I/O (ADR-0002): no store, no clock, no logging; the services
@@ -90,6 +91,17 @@ def new_run_id(*, random_hex: str) -> RunId:
     """A run identifier from random hex, truncated to the fixed width."""
     return RunId(f"{RUN_ID_PREFIX}{random_hex[:RUN_ID_HEX_DIGITS]}")
 
+
+class OutOfFamilyError(ValueError):
+    """An out-of-family ``kind`` pattern (spec §12.1): the question is rejected.
+
+    Raised by the `CheckQuestion` validator and carried inside the validation
+    error context: the web layer maps it to the typed 422 problem
+    ``pattern_not_in_family`` (RB-17) through this typed signal, never by
+    matching the message text, and never reinterprets the pattern.
+    """
+
+
 class CheckQuestion(BaseModel):
     """The formal question handed to a runner; the family fixes the endpoint.
 
@@ -108,11 +120,12 @@ class CheckQuestion(BaseModel):
     def kind_belongs_to_family(self) -> Self:
         """Reject an out-of-family pattern (spec §12.1), never reinterpret it."""
         if self.kind not in FAMILY_PATTERNS[self.family]:
-            raise ValueError(
+            raise OutOfFamilyError(
                 f"Pattern {self.kind!r} is outside family {self.family!r} (spec §12.1):"
                 " the question is rejected, never reinterpreted."
             )
         return self
+
 
 class CheckCompleted(BaseModel):
     """A runner outcome carrying the normalized engine output as opaque JSON."""
@@ -123,6 +136,7 @@ class CheckCompleted(BaseModel):
     output: dict[str, JsonValue]
     command: tuple[str, ...]
     """The tool command that produced this output, archived with the run (spec §12.5)."""
+
 
 class CheckFailed(BaseModel):
     """An explicit runner failure: engine error or timeout, with a detail."""
@@ -135,13 +149,16 @@ class CheckFailed(BaseModel):
     command: tuple[str, ...]
     """The tool command that was attempted, archived with the run (spec §12.5)."""
 
+
 type CheckOutcome = CheckCompleted | CheckFailed
 """Discriminated union of the runner outcomes (discriminator: ``outcome``)."""
+
 
 def canonical_question_json(*, question: CheckQuestion) -> str:
     """The deterministic JSON serialization of a question (sorted keys, compact)."""
     payload = question.model_dump(mode="json")
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
 
 def run_key(*, model_id: ModelId, question: CheckQuestion) -> RunKey:
     """The idempotence key of a run: the hash of (model, question) (spec §5)."""
