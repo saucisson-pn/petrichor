@@ -1,6 +1,9 @@
 """FastAPI application factory (RB-02/RB-03).
 
 The API serves under /v1/ and the built frontend under /ui/ (no URL gap).
+Every error renders as a typed RFC 7807 problem+json document (RB-17):
+the review-refusal problem carries its typed payload, and a body that
+fails request validation renders as the ``invalid_body`` problem.
 """
 
 import os
@@ -8,11 +11,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from petrichor.infrastructure.store.memory import create_in_memory_store
 from petrichor.infrastructure.store.postgres import create_postgres_store
+from petrichor.infrastructure.web.problems import (
+    problem_from_request_validation,
+    problem_response,
+)
 from petrichor.infrastructure.web.review import ProblemJsonError, register_review_routes
 from petrichor.models.primitives import DatabaseUrl
 from petrichor.services import health
@@ -52,12 +60,15 @@ def create_app(
 
     @app.exception_handler(ProblemJsonError)
     def _problem_json_handler(_request: Request, exc: ProblemJsonError) -> JSONResponse:
-        """Render typed errors as RFC 7807 problem+json."""
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={"type": "about:blank", "title": "Invalid verdict", "detail": exc.detail},
-            media_type="application/problem+json",
-        )
+        """Render typed errors as RFC 7807 problem+json (RB-17)."""
+        return problem_response(payload=exc.payload)
+
+    @app.exception_handler(RequestValidationError)
+    def _request_validation_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        """Render request-validation failures as the typed invalid-body problem."""
+        return problem_response(payload=problem_from_request_validation(errors=exc.errors()))
 
     if ui_dir is not None and ui_dir.is_dir():
         app.mount(UI_PREFIX, StaticFiles(directory=ui_dir, html=True), name="ui")
