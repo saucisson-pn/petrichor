@@ -1,4 +1,4 @@
-```The built-in static engine (RB-14, spec §18.1).
+"""The built-in static engine (RB-14, spec §18.1).
 
 The mini-engine is the sole producer of *static* verdicts (spec §18.1,
 §19.4): P/T-invariants (kernel of the incidence matrix), siphons and
@@ -7,7 +7,7 @@ traps, structural bounds, Tarjan SCCs over the reachability graph, BFS
 starvation witness. It never calls an external tool and never emits an
 implicit verdict: a net beyond its capacity is rejected explicitly with
 ``NetBeyondCapacityError`` (spec §14.2, §18.5).
-```
+"""
 
 import sys
 from dataclasses import dataclass, field, replace
@@ -32,36 +32,36 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 MAX_REACHABLE_STATES = 10_000
-``Capacity cap of the reachability-graph exploration.``
+"""Capacity cap of the reachability-graph exploration."""
 
 MAX_PLACES_FOR_INVARIANT_ENUMERATION = 16
-``Capacity cap of the 0/1-support invariant enumeration (2^n subsets).``
+"""Capacity cap of the 0/1-support invariant enumeration (2^n subsets)."""
 
 MAX_PLACES_FOR_AUTOMORPHISM_SEARCH = 16
-``Capacity cap of the automorphism backtracking search.``
+"""Capacity cap of the automorphism backtracking search."""
 
 MAX_AUTOMORPHISM_NODES = 100_000
-``Backtracking-node budget of the automorphism search.``
+"""Backtracking-node budget of the automorphism search."""
 
 type Marking = tuple[int, ...]
-``A full marking vector, indexed like the model's place tuple.``
+"""A full marking vector, indexed like the model's place tuple."""
 
 
 class PetriEngineError(Exception):
-    ``Base class of every domain error raised by the engine package.``
+    """Base class of every domain error raised by the engine package."""
 
 
 class NetBeyondCapacityError(PetriEngineError):
-    ``The net exceeds the engine capacity: explicit rejection, never a silent result.``
+    """The net exceeds the engine capacity: explicit rejection, never a silent result."""
 
 
 class UnsupportedFormalismError(PetriEngineError):
-    ``The engine analyzes P/T nets only; Symmetric nets are rejected (unfolding is out of M2).``
+    """The engine analyzes P/T nets only; Symmetric nets are rejected (unfolding is out of M2)."""
 
 
 @dataclass
 class _TransitionInputOutput:
-    ``Weighted pre- and post-sets of one transition, over place names.``
+    """Weighted pre- and post-sets of one transition, over place names."""
 
     pre: dict[str, int] = field(default_factory=dict)
     post: dict[str, int] = field(default_factory=dict)
@@ -69,7 +69,7 @@ class _TransitionInputOutput:
 
 @dataclass(frozen=True)
 class StateGraph:
-    ``The reachability graph of a P/T net, in BFS order from the initial marking.``
+    """The reachability graph of a P/T net, in BFS order from the initial marking."""
 
     place_names: tuple[str, ...]
     initial: Marking
@@ -80,7 +80,7 @@ class StateGraph:
 
 
 def _require_pt(*, model: CanonicalModel) -> None:
-    ``Reject non-P/T formalisms explicitly (Symmetric unfolding is out of M2 scope).``
+    """Reject non-P/T formalisms explicitly (Symmetric unfolding is out of M2 scope)."""
     if model.formalism != "pt":
         logger.warning(
             "engine.model.rejected",
@@ -93,12 +93,12 @@ def _require_pt(*, model: CanonicalModel) -> None:
 
 
 def _place_names(*, model: CanonicalModel) -> tuple[str, ...]:
-    ``The place names of the model, in declaration order.``
+    """The place names of the model, in declaration order."""
     return tuple(place.name for place in model.places)
 
 
 def _transition_input_output(*, model: CanonicalModel) -> dict[str, _TransitionInputOutput]:
-    ``Per transition, the weighted pre- and post-sets over place names.``
+    """Per transition, the weighted pre- and post-sets over place names."""
     place_ids: set[str] = {place.id for place in model.places}
     names_by_id: dict[str, str] = {
         element.id: element.name for element in (*model.places, *model.transitions)
@@ -130,7 +130,7 @@ def _transition_input_output(*, model: CanonicalModel) -> dict[str, _TransitionI
 def _fire(
     *, marking: Marking, index_of: dict[str, int], input_output: _TransitionInputOutput
 ) -> Marking | None:
-    ``The successor marking of firing the transition, or None if not enabled.``
+    """The successor marking of firing the transition, or None if not enabled."""
     if any(marking[index_of[place]] < weight for place, weight in input_output.pre.items()):
         return None
     result = list(marking)
@@ -144,12 +144,12 @@ def _fire(
 def _explore(
     *, model: CanonicalModel, max_states: int, raise_on_cap: bool
 ) -> tuple[StateGraph, bool]:
-    ``BFS the reachability graph up to ``max_states`` states.
+    """BFS the reachability graph up to ``max_states`` states.
 
     With ``raise_on_cap`` a capacity breach raises ``NetBeyondCapacityError``;
     otherwise the exploration stops at the cap and returns the partial graph
     with ``truncated=True`` - an explicit degradation, never a silent result.
-    ``
+    """
     _require_pt(model=model)
     place_names = _place_names(model=model)
     index_of = {name: position for position, name in enumerate(place_names)}
@@ -211,7 +211,7 @@ def _explore(
 
 
 def explore_state_graph(*, model: CanonicalModel) -> StateGraph:
-    ``BFS the reachability graph; raises NetBeyondCapacityError past the cap.``
+    """BFS the reachability graph; raises NetBeyondCapacityError past the cap."""
     graph, _truncated = _explore(model=model, max_states=MAX_REACHABLE_STATES, raise_on_cap=True)
     return graph
 
@@ -219,16 +219,16 @@ def explore_state_graph(*, model: CanonicalModel) -> StateGraph:
 def explore_state_graph_bounded(
     *, model: CanonicalModel, max_states: int
 ) -> tuple[StateGraph, bool]:
-    ``BFS the reachability graph up to ``max_states`` states.
+    """BFS the reachability graph up to ``max_states`` states.
 
     Returns the (possibly partial) graph and whether it was truncated at
     the cap - the explicit degradation path for unbounded nets (spec §14).
-    ``
+    """
     return _explore(model=model, max_states=max_states, raise_on_cap=False)
 
 
 def _kernel_basis(*, matrix: list[list[Fraction]]) -> list[list[Fraction]]:
-    ``Exact null-space basis of a rational matrix, by Gauss-Jordan elimination.``
+    """Exact null-space basis of a rational matrix, by Gauss-Jordan elimination."""
     rows = [row[:] for row in matrix]
     row_count = len(rows)
     column_count = len(rows[0]) if rows else 0
@@ -259,7 +259,7 @@ def _kernel_basis(*, matrix: list[list[Fraction]]) -> list[list[Fraction]]:
 
 
 def _incidence_transposed(*, model: CanonicalModel) -> list[list[Fraction]]:
-    ``C^T (transitions x places) of the incidence matrix C = post - pre.``
+    """C^T (transitions x places) of the incidence matrix C = post - pre."""
     place_names = _place_names(model=model)
     index_of = {name: position for position, name in enumerate(place_names)}
     input_outputs = _transition_input_output(model=model)
@@ -273,7 +273,7 @@ def _incidence_transposed(*, model: CanonicalModel) -> list[list[Fraction]]:
 
 
 def place_invariants(*, model: CanonicalModel) -> tuple[tuple[Fraction, ...], ...]:
-    ``Kernel basis of C^T: the P/T-invariant space (spec §18.1, incidence kernel).``
+    """Kernel basis of C^T: the P/T-invariant space (spec §18.1, incidence kernel)."""
     _require_pt(model=model)
     basis = _kernel_basis(matrix=_incidence_transposed(model=model))
     logger.debug("engine.invariants.computed", invariant_count=len(basis))
@@ -283,7 +283,7 @@ def place_invariants(*, model: CanonicalModel) -> tuple[tuple[Fraction, ...], ..
 def _is_invariant_support(
     *, support: frozenset[str], input_outputs: dict[str, _TransitionInputOutput]
 ) -> bool:
-    ``Whether the 0/1 indicator of the support is a P-invariant.``
+    """Whether the 0/1 indicator of the support is a P-invariant."""
     for input_output in input_outputs.values():
         consumed = sum(weight for place, weight in input_output.pre.items() if place in support)
         produced = sum(weight for place, weight in input_output.post.items() if place in support)
@@ -293,12 +293,12 @@ def _is_invariant_support(
 
 
 def positive_invariants(*, model: CanonicalModel) -> tuple[tuple[str, ...], ...]:
-    ``The minimal 0/1-support P-invariants, by bounded support enumeration (spec §18.1).
+    """The minimal 0/1-support P-invariants, by bounded support enumeration (spec §18.1).
 
     Invariant supports are closed under union, so the enumeration is
     filtered down to the minimal ones (no other support is a proper
     subset): those are the generators of the positive invariant cone.
-    ``
+    """
     _require_pt(model=model)
     place_names = _place_names(model=model)
     if len(place_names) > MAX_PLACES_FOR_INVARIANT_ENUMERATION:
@@ -325,11 +325,11 @@ def positive_invariants(*, model: CanonicalModel) -> tuple[tuple[str, ...], ...]
 
 
 def structural_bounds(*, model: CanonicalModel) -> dict[str, int]:
-    ``Per-place structural bound from the 0/1 P-invariants (spec §18.1, bounds).
+    """Per-place structural bound from the 0/1 P-invariants (spec §18.1, bounds).
 
     Each positive invariant conserves its total token count: the sum of
     the initial markings over its support is a per-place upper bound.
-    ``
+    """
     initial: dict[str, int] = {place.name: place.initial_marking for place in model.places}
     bounds: dict[str, int] = {}
     for invariant in positive_invariants(model=model):
@@ -343,7 +343,7 @@ def structural_bounds(*, model: CanonicalModel) -> dict[str, int]:
 def _siphon_keeps(
     *, place: str, current: set[str], input_outputs: dict[str, _TransitionInputOutput]
 ) -> bool:
-    ``A place stays in a siphon iff every transition producing it consumes from the siphon.``
+    """A place stays in a siphon iff every transition producing it consumes from the siphon."""
     return all(
         any(source in current for source in input_output.pre)
         for input_output in input_outputs.values()
@@ -354,7 +354,7 @@ def _siphon_keeps(
 def _trap_keeps(
     *, place: str, current: set[str], input_outputs: dict[str, _TransitionInputOutput]
 ) -> bool:
-    ``A place stays in a trap iff every transition consuming it produces into the trap.``
+    """A place stays in a trap iff every transition consuming it produces into the trap."""
     return all(
         any(target in current for target in input_output.post)
         for input_output in input_outputs.values()
@@ -363,7 +363,7 @@ def _trap_keeps(
 
 
 class _KeepsPredicate(Protocol):
-    ``The place-removal predicate of a siphon/trap fixed-point iteration.``
+    """The place-removal predicate of a siphon/trap fixed-point iteration."""
 
     def __call__(
         self, *, place: str, current: set[str], input_outputs: dict[str, _TransitionInputOutput]
@@ -375,7 +375,7 @@ def _greatest_fixed_point(
     model: CanonicalModel,
     keeps: _KeepsPredicate,
 ) -> frozenset[str]:
-    ``Greatest fixed point of a monotone place-removal operator.``
+    """Greatest fixed point of a monotone place-removal operator."""
     input_outputs = _transition_input_output(model=model)
     current = set(_place_names(model=model))
     changed = True
@@ -389,7 +389,7 @@ def _greatest_fixed_point(
 
 
 def maximal_siphon(*, model: CanonicalModel) -> frozenset[str]:
-    ``The maximal siphon: greatest fixed point of the siphon operator (spec §18.1).``
+    """The maximal siphon: greatest fixed point of the siphon operator (spec §18.1)."""
     _require_pt(model=model)
     siphon = _greatest_fixed_point(model=model, keeps=_siphon_keeps)
     logger.debug("engine.siphon.computed", size=len(siphon))
@@ -397,7 +397,7 @@ def maximal_siphon(*, model: CanonicalModel) -> frozenset[str]:
 
 
 def maximal_trap(*, model: CanonicalModel) -> frozenset[str]:
-    ``The maximal trap: greatest fixed point of the trap operator (spec §18.1).``
+    """The maximal trap: greatest fixed point of the trap operator (spec §18.1)."""
     _require_pt(model=model)
     trap = _greatest_fixed_point(model=model, keeps=_trap_keeps)
     logger.debug("engine.trap.computed", size=len(trap))
@@ -406,7 +406,7 @@ def maximal_trap(*, model: CanonicalModel) -> frozenset[str]:
 
 @dataclass
 class _TarjanState:
-    ``The mutable working state of Tarjan's SCC algorithm.``
+    """The mutable working state of Tarjan's SCC algorithm."""
 
     index: dict[Marking, int] = field(default_factory=dict)
     low: dict[Marking, int] = field(default_factory=dict)
@@ -417,7 +417,7 @@ class _TarjanState:
 
 
 def _strong_connect(*, graph: StateGraph, node: Marking, state: _TarjanState) -> None:
-    ``One recursive step of Tarjan's SCC algorithm.``
+    """One recursive step of Tarjan's SCC algorithm."""
     state.index[node] = state.low[node] = state.counter
     state.counter += 1
     state.stack.append(node)
@@ -440,7 +440,7 @@ def _strong_connect(*, graph: StateGraph, node: Marking, state: _TarjanState) ->
 
 
 def tarjan_scc(*, graph: StateGraph) -> tuple[tuple[Marking, ...], ...]:
-    ``Tarjan's strongly connected components over the reachability graph (spec §18.1).``
+    """Tarjan's strongly connected components over the reachability graph (spec §18.1)."""
     state = _TarjanState()
     previous_limit = sys.getrecursionlimit()
     sys.setrecursionlimit(max(previous_limit, MAX_REACHABLE_STATES + 1000))
@@ -460,7 +460,7 @@ def _place_signature(
     place: str,
     input_outputs: dict[str, _TransitionInputOutput],
 ) -> tuple[int, tuple[tuple[str, int], ...]]:
-    ``Structural signature of a place: initial marking + sorted incident arc kinds.``
+    """Structural signature of a place: initial marking + sorted incident arc kinds."""
     incident = sorted(
         (direction, weight)
         for input_output in input_outputs.values()
@@ -477,7 +477,7 @@ def _input_output_key(
     input_output: _TransitionInputOutput,
     mapping: dict[str, str],
 ) -> tuple[frozenset[tuple[str, int]], frozenset[tuple[str, int]]]:
-    ``The pre/post key of a transition, place names mapped through the automorphism.``
+    """The pre/post key of a transition, place names mapped through the automorphism."""
     pre = frozenset((mapping[place], weight) for place, weight in input_output.pre.items())
     post = frozenset((mapping[place], weight) for place, weight in input_output.post.items())
     return (pre, post)
@@ -489,7 +489,7 @@ def _complete_automorphism(
     input_outputs: dict[str, _TransitionInputOutput],
     mapping: dict[str, str],
 ) -> dict[str, str] | None:
-    ``Extend a place map to a full automorphism, or None if it does not extend.``
+    """Extend a place map to a full automorphism, or None if it does not extend."""
     own_keys = {
         (frozenset(input_output.pre.items()), frozenset(input_output.post.items())): name
         for name, input_output in input_outputs.items()
@@ -521,7 +521,7 @@ def _complete_automorphism(
 
 @dataclass
 class _AutomorphismSearch:
-    ``The mutable working state of the automorphism backtracking search.``
+    """The mutable working state of the automorphism backtracking search."""
 
     order: tuple[str, ...]
     candidates: dict[str, tuple[str, ...]]
@@ -534,7 +534,7 @@ class _AutomorphismSearch:
 
 
 def _search_automorphisms(*, search: _AutomorphismSearch, position: int) -> None:
-    ``Backtracking search of every place permutation that extends to an automorphism.``
+    """Backtracking search of every place permutation that extends to an automorphism."""
     search.budget += 1
     if search.budget > MAX_AUTOMORPHISM_NODES:
         logger.warning(
@@ -564,7 +564,7 @@ def _search_automorphisms(*, search: _AutomorphismSearch, position: int) -> None
 
 
 def _automorphisms(*, model: CanonicalModel) -> tuple[dict[str, str], ...]:
-    ``Every automorphism of the net, as a place-name map (spec §14.5, verified symmetry).``
+    """Every automorphism of the net, as a place-name map (spec §14.5, verified symmetry)."""
     _require_pt(model=model)
     place_names = _place_names(model=model)
     if len(place_names) > MAX_PLACES_FOR_AUTOMORPHISM_SEARCH:
@@ -601,7 +601,7 @@ def _apply_automorphism(
     index_of: dict[str, int],
     automorphism: dict[str, str],
 ) -> Marking:
-    ``The image of a marking under a place permutation.``
+    """The image of a marking under a place permutation."""
     result = [0] * len(marking)
     for name, position in index_of.items():
         result[index_of[automorphism[name]]] = marking[position]
@@ -609,7 +609,7 @@ def _apply_automorphism(
 
 
 def symmetry_orbits(*, model: CanonicalModel, graph: StateGraph) -> tuple[frozenset[Marking], ...]:
-    ``Orbits of the reachable states under the net's automorphism group (spec §14.5).``
+    """Orbits of the reachable states under the net's automorphism group (spec §14.5)."""
     automorphisms = _automorphisms(model=model)
     index_of = {name: position for position, name in enumerate(graph.place_names)}
     orbits: list[frozenset[Marking]] = []
@@ -632,7 +632,7 @@ def symmetry_orbits(*, model: CanonicalModel, graph: StateGraph) -> tuple[frozen
 
 
 def _reverse_adjacency(*, graph: StateGraph) -> dict[Marking, tuple[Marking, ...]]:
-    ``The reversed edge list of the reachability graph.``
+    """The reversed edge list of the reachability graph."""
     reverse: dict[Marking, list[Marking]] = {state: [] for state in graph.states}
     for source, edges in graph.successors.items():
         for _, target in edges:
@@ -645,7 +645,7 @@ def _path_from_initial(
     graph: StateGraph,
     target_predicate: Callable[[Marking], bool],
 ) -> tuple[Marking, ...]:
-    ``A BFS path from the initial marking to a state satisfying the predicate.``
+    """A BFS path from the initial marking to a state satisfying the predicate."""
     if target_predicate(graph.initial):
         return (graph.initial,)
     parents: dict[Marking, Marking] = {}
@@ -668,14 +668,14 @@ def _path_from_initial(
 
 
 def _sparse(*, marking: Marking, place_names: tuple[str, ...]) -> MarkedPlaces:
-    ``The sparse, sorted (place, tokens) view of a full marking.``
+    """The sparse, sorted (place, tokens) view of a full marking."""
     return tuple(
         (name, count) for name, count in zip(place_names, marking, strict=True) if count > 0
     )
 
 
 def check_ag_ef(*, model: CanonicalModel, place: str) -> Verdict:
-    ``Verdict of ``AG EF (place marked)`` by backward BFS (spec §18.1).``
+    """Verdict of ``AG EF (place marked)`` by backward BFS (spec §18.1)."""
     graph = explore_state_graph(model=model)
     if place not in graph.place_names:
         raise PetriEngineError(f"Unknown place {place!r}: not in the model.")
@@ -706,7 +706,7 @@ def check_ag_ef(*, model: CanonicalModel, place: str) -> Verdict:
 
 
 def check_ef_deadlock(*, model: CanonicalModel) -> Verdict:
-    ``Verdict of ``EF DEADLOCK`` by reachability-graph exploration (deadlock detection).``
+    """Verdict of ``EF DEADLOCK`` by reachability-graph exploration (deadlock detection)."""
     graph = explore_state_graph(model=model)
     if not graph.deadlocks:
         logger.debug("engine.ef_deadlock.verdict", value="false")
@@ -728,7 +728,7 @@ def _cycle_within(
     component: frozenset[Marking],
     successors: dict[Marking, tuple[tuple[str, Marking], ...]],
 ) -> tuple[Marking, ...]:
-    ``One concrete cycle inside a non-trivial SCC (or a self-loop).``
+    """One concrete cycle inside a non-trivial SCC (or a self-loop)."""
     start = next(iter(component))
     seen: dict[Marking, int] = {start: 0}
     path = [start]
@@ -736,14 +736,14 @@ def _cycle_within(
     while True:
         next_marking = next(target for _, target in successors[current] if target in component)
         if next_marking in seen:
-            return (*path[seen[next_marking] :, next_marking)
+            return (*path[seen[next_marking]:], next_marking)
         seen[next_marking] = len(path)
         path.append(next_marking)
         current = next_marking
 
 
 def find_starvation_cycle(*, model: CanonicalModel, place: str) -> CycleWitness | None:
-    ``A reachable cycle of markings where ``place`` never holds (cyclic starvation witness).``
+    """A reachable cycle of markings where ``place`` never holds (cyclic starvation witness)."""
     graph = explore_state_graph(model=model)
     if place not in graph.place_names:
         raise PetriEngineError(f"Unknown place {place!r}: not in the model.")
@@ -782,7 +782,7 @@ def find_starvation_cycle(*, model: CanonicalModel, place: str) -> CycleWitness 
 
 
 class StaticAnalysis(BaseModel):
-    ``The full static report of the engine over one model (spec §18.1).``
+    """The full static report of the engine over one model (spec §18.1)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -801,7 +801,7 @@ class StaticAnalysis(BaseModel):
 
 
 def analyze(*, model: CanonicalModel) -> StaticAnalysis:
-    ``Run every static analysis of the engine and bundle the report.``
+    """Run every static analysis of the engine and bundle the report."""
     graph = explore_state_graph(model=model)
     components = tarjan_scc(graph=graph)
     report = StaticAnalysis(

@@ -1,4 +1,4 @@
-```Canonical ``petri+json`` v1.0 schema and content hashing (RB-12, spec §13).
+"""Canonical ``petri+json`` v1.0 schema and content hashing (RB-12, spec §13).
 
 The canonical JSON document is the storage truth of Petrichor: stable
 element ids, first-class layout and annotations, and a content hash that
@@ -10,7 +10,7 @@ new model, while any structural or marking change does.
 The hash is the idempotence pillar of models, runs and studies (issue
 #12); every regression on it is blocking, and the test module pins the
 sample hash literally.
-```
+"""
 
 import hashlib
 import json
@@ -23,22 +23,22 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 logger = structlog.get_logger(__name__)
 
 ElementId = NewType("ElementId", str)
-``A stable element identifier (place, transition or arc), e.g. ``pl_011``.``
+"""A stable element identifier (place, transition or arc), e.g. ``pl_011``."""
 
 ElementName = NewType("ElementName", str)
-``The semantic name of a place or transition; the hash keys on it, not on ids.``
+"""The semantic name of a place or transition; the hash keys on it, not on ids."""
 
 ModelId = NewType("ModelId", str)
-``A stable model identifier, e.g. ``mdl_8f3ac1``.``
+"""A stable model identifier, e.g. ``mdl_8f3ac1``."""
 
 ContentHash = NewType("ContentHash", str)
-``A canonical content hash, formatted ``sha256:<64 lowercase hex>``.``
+"""A canonical content hash, formatted ``sha256:<64 lowercase hex>``."""
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
-``Any JSON-compatible value (PEP 695 recursive alias).``
+"""Any JSON-compatible value (PEP 695 recursive alias)."""
 
 type Formalism = Literal["pt", "symmetric"]
-``The net formalism stored by the canonical schema (spec §13).``
+"""The net formalism stored by the canonical schema (spec §13)."""
 
 HASH_ALGORITHM_NAME = "sha256"
 HASH_PREFIX = f"{HASH_ALGORITHM_NAME}:"
@@ -47,23 +47,23 @@ CONTENT_HASH_PATTERN = re.compile(rf"{HASH_ALGORITHM_NAME}:[0-9a-f]{{{HEX_DIGITS
 CANONICAL_JSON_SEPARATORS = (",", ":")
 PLACEHOLDER_CONTENT_HASH = ContentHash(f"{HASH_PREFIX}{'0' * HEX_DIGITS_PER_HASH}")
 INHIBITOR_ARC_ANNOTATION_KEY = "inhibitor"
-``The arc annotation key marking an inhibitor (negative) arc, set by the PNML importer.``
+"""The arc annotation key marking an inhibitor (negative) arc, set by the PNML importer."""
 
 
 class PetriCanonicalError(Exception):
-    ``Base class of every domain error raised by this module.``
+    """Base class of every domain error raised by this module."""
 
 
 class InvalidCanonicalModelError(PetriCanonicalError):
-    ``A payload does not conform to the ``petri+json`` v1.0 schema.``
+    """A payload does not conform to the ``petri+json`` v1.0 schema."""
 
 
 class UnknownElementError(PetriCanonicalError):
-    ``No place, transition or arc carries the requested element id.``
+    """No place, transition or arc carries the requested element id."""
 
 
 class Layout(BaseModel):
-    ``Graphical position of an element; excluded from the content hash.``
+    """Graphical position of an element; excluded from the content hash."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -72,7 +72,7 @@ class Layout(BaseModel):
 
 
 class Element(BaseModel):
-    ``A net element with a stable id, a semantic name and presentation data.``
+    """A net element with a stable id, a semantic name and presentation data."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -83,17 +83,17 @@ class Element(BaseModel):
 
 
 class Place(Element):
-    ``One place of the net, with its initial marking.``
+    """One place of the net, with its initial marking."""
 
     initial_marking: int = Field(ge=0)
 
 
 class Transition(Element):
-    ``One transition of the net.``
+    """One transition of the net."""
 
 
 class Arc(BaseModel):
-    ``One arc, binding a source element to a target element with a weight.``
+    """One arc, binding a source element to a target element with a weight."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -105,7 +105,7 @@ class Arc(BaseModel):
 
 
 class CanonicalModel(BaseModel):
-    ``The ``petri+json`` v1.0 document: the storage truth (spec §13).``
+    """The ``petri+json`` v1.0 document: the storage truth (spec §13)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -125,7 +125,7 @@ class CanonicalModel(BaseModel):
     @field_validator("content_hash")
     @classmethod
     def check_content_hash_format(cls, value: ContentHash) -> ContentHash:
-        ``Reject any hash that is not ``sha256:`` followed by 64 lowercase hex digits.``
+        """Reject any hash that is not ``sha256:`` followed by 64 lowercase hex digits."""
         if CONTENT_HASH_PATTERN.fullmatch(value) is None:
             raise ValueError(
                 f"content_hash must be '{HASH_PREFIX}' followed by"
@@ -135,7 +135,7 @@ class CanonicalModel(BaseModel):
 
     @model_validator(mode="after")
     def check_semantic_integrity(self) -> CanonicalModel:
-        ``Enforce the invariants the canonical hash relies on.``
+        """Enforce the invariants the canonical hash relies on."""
         elements: tuple[Element | Arc, ...] = (*self.places, *self.transitions, *self.arcs)
         element_ids = [element.id for element in elements]
         if len(set(element_ids)) != len(element_ids):
@@ -159,11 +159,11 @@ class CanonicalModel(BaseModel):
 
 
 def semantic_projection(*, model: CanonicalModel) -> dict[str, object]:
-    ``Project a model onto its semantic part - the only part the hash covers.
+    """Project a model onto its semantic part - the only part the hash covers.
 
     Ids are resolved to element names, so renaming an id cannot change the
     projection; layout, annotations, lineage and metadata are dropped.
-    ``
+    """
     elements: tuple[Element, ...] = (*model.places, *model.transitions)
     names_by_id = {element.id: element.name for element in elements}
     places: list[dict[str, JsonValue]] = [
@@ -195,14 +195,14 @@ def semantic_projection(*, model: CanonicalModel) -> dict[str, object]:
 
 
 def canonical_json(*, payload: object) -> str:
-    ``Serialize a JSON payload deterministically: sorted keys, tight separators.``
+    """Serialize a JSON payload deterministically: sorted keys, tight separators."""
     return json.dumps(
         payload, sort_keys=True, separators=CANONICAL_JSON_SEPARATORS, ensure_ascii=False
     )
 
 
 def compute_content_hash(*, model: CanonicalModel) -> ContentHash:
-    ``Hash the semantic projection of a model (ids, layout, annotations excluded).``
+    """Hash the semantic projection of a model (ids, layout, annotations excluded)."""
     projection = semantic_projection(model=model)
     logger.debug(
         "canonical.projection.built",
@@ -217,12 +217,12 @@ def compute_content_hash(*, model: CanonicalModel) -> ContentHash:
 
 
 def serialize_model(*, model: CanonicalModel) -> str:
-    ``Full deterministic serialization of a model; round-trips without loss.``
+    """Full deterministic serialization of a model; round-trips without loss."""
     return canonical_json(payload=model.model_dump(mode="json"))
 
 
 def validate_canonical_model(*, payload: object) -> CanonicalModel:
-    ``Validate a parsed payload against the schema and its stored hash.``
+    """Validate a parsed payload against the schema and its stored hash."""
     if not isinstance(payload, dict):
         logger.warning("canonical.model.rejected", reason="not_a_json_object")
         raise InvalidCanonicalModelError("The canonical document must be a JSON object.")
@@ -247,7 +247,7 @@ def validate_canonical_model(*, payload: object) -> CanonicalModel:
 
 
 def parse_canonical_json(*, text: str) -> CanonicalModel:
-    ``Parse and strictly validate a canonical ``petri+json`` document.``
+    """Parse and strictly validate a canonical ``petri+json`` document."""
     try:
         payload: object = json.loads(text)
     except json.JSONDecodeError as error:
@@ -267,11 +267,11 @@ LINEAGE_DEFAULTS: dict[str, object] = {
 
 
 def build_canonical_model(*, payload: dict[str, object]) -> CanonicalModel:
-    ``Assemble a canonical model from a raw document and stamp its content hash.
+    """Assemble a canonical model from a raw document and stamp its content hash.
 
     Lineage fields default to empty; the ``content_hash`` of the payload, if
     any, is ignored and recomputed from the semantic part.
-    ``
+    """
     full_payload = {**LINEAGE_DEFAULTS, **payload}
     draft = CanonicalModel.model_validate(
         {**full_payload, "content_hash": PLACEHOLDER_CONTENT_HASH}
@@ -285,12 +285,12 @@ def build_canonical_model(*, payload: dict[str, object]) -> CanonicalModel:
 def with_element_annotation(
     *, model: CanonicalModel, element_id: ElementId, key: str, value: JsonValue
 ) -> CanonicalModel:
-    ``Return a copy of ``model`` with one annotation set on one element.
+    """Return a copy of ``model`` with one annotation set on one element.
 
     Annotations live outside the content hash (spec §13): the returned model
     keeps the same ``content_hash`` - editing an annotation never creates a
     new model. Raises ``UnknownElementError`` when no element carries the id.
-    ``
+    """
     if not key:
         raise ValueError("The annotation key must be non-empty.")
     payload = model.model_dump(mode="json")
