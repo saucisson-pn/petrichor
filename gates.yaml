@@ -33,6 +33,7 @@ gates:
   - id: mypy-strict
     flavor: python
     enabled: true
+    command: uv run mypy src tests
   - id: import-linter-onion
     flavor: python
     enabled: true
