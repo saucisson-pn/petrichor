@@ -1,12 +1,13 @@
-"""In-memory implementation of the state-store contract (RB-05)."""
+"""In-memory implementation of the state-store contract (RB-05/RB-19)."""
 
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import uuid
+    from datetime import datetime
 
+    from petrichor.models.auth import SessionId, WebSession
     from petrichor.models.verdict import PullRequestNumber, ReviewVerdict
-    from petrichor.services.ports import ReviewVerdictStore
 
 
 class InMemoryStore:
@@ -15,6 +16,7 @@ class InMemoryStore:
     def __init__(self) -> None:
         """Initialize the empty in-memory store."""
         self._verdicts: dict[uuid.UUID, ReviewVerdict] = {}
+        self._sessions: dict[SessionId, WebSession] = {}
 
     def save_verdict(self, *, verdict: ReviewVerdict) -> ReviewVerdict:
         """Store a verdict keyed by its id."""
@@ -34,7 +36,23 @@ class InMemoryStore:
         """Fetch one verdict by id, or None."""
         return self._verdicts.get(verdict_id)
 
+    def save_session(self, *, session: WebSession) -> WebSession:
+        """Store a session keyed by its opaque id."""
+        self._sessions[session.session_id] = session
+        return session
 
-def create_in_memory_store() -> ReviewVerdictStore:
+    def get_session(self, *, session_id: SessionId, now: datetime) -> WebSession | None:
+        """Return the session if it exists and is not expired."""
+        session = self._sessions.get(session_id)
+        if session is None or session.expires_at <= now:
+            return None
+        return session
+
+    def delete_session(self, *, session_id: SessionId) -> None:
+        """Destroy a session."""
+        self._sessions.pop(session_id, None)
+
+
+def create_in_memory_store() -> InMemoryStore:
     """Build the default in-memory store."""
     return InMemoryStore()

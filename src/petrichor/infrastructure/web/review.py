@@ -23,12 +23,25 @@ MAX_PAGE = 200
 class ProblemJsonError(HTTPException):
     """An RFC 7807 problem+json error (handler registered on the app)."""
 
-    def __init__(self, *, status_code: int, detail: str) -> None:
-        """Carry the status and detail; rendered as problem+json by the handler."""
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        detail: str,
+        title: str = "Invalid request",
+        reason: str | None = None,
+    ) -> None:
+        """Carry the status, detail, title and optional reason slug."""
         super().__init__(status_code=status_code, detail=detail)
+        self.title = title
+        self.reason = reason
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from fastapi import params
+
     from petrichor.services.ports import ReviewVerdictStore
 
 
@@ -67,10 +80,15 @@ def _to_out(verdict: ReviewVerdict) -> VerdictOut:
     )
 
 
-def register_review_routes(router_target: APIRouter, *, store: ReviewVerdictStore) -> None:
+def register_review_routes(
+    router_target: APIRouter,
+    *,
+    store: ReviewVerdictStore,
+    dependencies: Sequence[params.Depends] | None = None,
+) -> None:
     """Attach the review endpoints to the API router with the given store."""
 
-    @router_target.post("/review/verdicts", status_code=201)
+    @router_target.post("/review/verdicts", status_code=201, dependencies=list(dependencies or []))
     def post_verdict(payload: VerdictIn) -> VerdictOut:
         """Record one verdict; a refusal requires a reason (problem+json on 422)."""
         try:
@@ -83,10 +101,12 @@ def register_review_routes(router_target: APIRouter, *, store: ReviewVerdictStor
                 reason=ReasonText(payload.reason) if payload.reason is not None else None,
             )
         except RefusalRequiresReasonError as error:
-            raise ProblemJsonError(status_code=422, detail=str(error)) from error
+            raise ProblemJsonError(
+                status_code=422, detail=str(error), title="Invalid verdict"
+            ) from error
         return _to_out(verdict)
 
-    @router_target.get("/review/verdicts")
+    @router_target.get("/review/verdicts", dependencies=list(dependencies or []))
     def get_verdicts(
         pull_request_number: Annotated[int | None, Query(gt=0)] = None,
         limit: Annotated[int, Query(gt=0, le=MAX_PAGE)] = DEFAULT_PAGE,

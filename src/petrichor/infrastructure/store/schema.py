@@ -16,3 +16,13 @@ review_verdicts = Table(
     Column("proposed_tests", Text, nullable=False, server_default=""),
     Column("reason", Text, nullable=True),
 )
+
+sessions = Table(
+    "sessions",
+    metadata,
+    Column("session_id", String(64), primary_key=True),
+    Column("subject", String(255), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("id_token", Text, nullable=False),
+)
