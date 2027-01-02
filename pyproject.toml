@@ -40,6 +40,9 @@ packages = ["src/petrichor"]
 
 [dependency-groups]
 dev = [
+    # RB-19: dev-only RSA keypair to sign test tokens (Apache-2.0); production
+    # RS256 verification is stdlib-only (ADR-0101).
+    "cryptography>=46.0",
     "import-linter>=2.17",
     "mypy>=2.4",
     "pre-commit>=4.2",
