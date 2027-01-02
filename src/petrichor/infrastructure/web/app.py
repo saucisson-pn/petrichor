@@ -76,7 +76,12 @@ def create_app(
         """Render typed errors as RFC 7807 problem+json."""
         return JSONResponse(
             status_code=exc.status_code,
-            content={"type": "about:blank", "title": "Invalid verdict", "detail": exc.detail},
+            content={
+                "type": "about:blank",
+                "title": exc.title,
+                "status": exc.status_code,
+                "detail": exc.detail,
+            },
             media_type="application/problem+json",
         )
 
