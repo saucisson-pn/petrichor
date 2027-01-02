@@ -25,18 +25,31 @@ from petrichor.infrastructure.store.postgres import PostgresStore
 from petrichor.infrastructure.store.schema import review_verdicts
 from petrichor.infrastructure.store.schema import sessions as sessions_table
 from petrichor.models.auth import (
+    NONCE_LENGTH,
+    PENDING_LOGIN_TTL_SECONDS,
+    PKCE_VERIFIER_LENGTH,
     SESSION_TTL_SECONDS,
     AuthError,
+    BrowserBinding,
+    CodeVerifier,
     CsrfToken,
+    DuplicatePendingLoginError,
     DuplicateSessionError,
     IdToken,
+    Nonce,
+    PendingLogin,
+    PendingLoginPersistenceError,
+    ReturnTo,
     SessionId,
     SessionPersistenceError,
+    State,
+    StoredPendingLogin,
     Subject,
     WebSession,
 )
 from petrichor.models.primitives import DatabaseUrl
 from petrichor.models.verdict import AuthorName, PullRequestNumber, ReviewVerdict, VerdictKind
+from petrichor.services.sessions import hash_browser_binding, hash_state
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -44,11 +57,17 @@ if TYPE_CHECKING:
 
     from sqlalchemy.engine import Engine
 
-    from petrichor.services.ports import ReviewVerdictStore, SessionStore
+    from petrichor.services.ports import (
+        PendingLoginStore,
+        ReviewVerdictStore,
+        SessionStore,
+    )
 
 BASE_TIME = datetime.fromisoformat("2026-12-06T12:00:00+00:00")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 DEFAULT_SESSION_ID = SessionId("abc123")
+DEFAULT_PENDING_STATE = State("pending-state")
+DEFAULT_BROWSER_BINDING = BrowserBinding("browser-binding")
 
 type DbapiParameters = (
     Sequence[Sequence[object]]
@@ -137,6 +156,12 @@ def session_store(
     yield backend
 
 
+@pytest.fixture
+def pending_store() -> Generator[PendingLoginStore]:
+    """Build the in-memory pending-login backend for each test."""
+    yield InMemoryStore()
+
+
 def _session(*, session_id: SessionId = DEFAULT_SESSION_ID) -> WebSession:
     return WebSession(
         session_id=session_id,
@@ -145,6 +170,23 @@ def _session(*, session_id: SessionId = DEFAULT_SESSION_ID) -> WebSession:
         expires_at=BASE_TIME + timedelta(seconds=SESSION_TTL_SECONDS),
         id_token=IdToken("tok"),
         csrf_token=CsrfToken("csrf-test-token"),
+    )
+
+
+def _pending(
+    *,
+    state: State = DEFAULT_PENDING_STATE,
+    browser_binding: BrowserBinding = DEFAULT_BROWSER_BINDING,
+    created_at: datetime = BASE_TIME,
+) -> PendingLogin:
+    return PendingLogin(
+        state=state,
+        browser_binding=browser_binding,
+        nonce=Nonce("n" * NONCE_LENGTH),
+        code_verifier=CodeVerifier("v" * PKCE_VERIFIER_LENGTH),
+        return_to=ReturnTo("/ui/"),
+        created_at=created_at,
+        expires_at=created_at + timedelta(seconds=PENDING_LOGIN_TTL_SECONDS),
     )
 
 
@@ -381,3 +423,235 @@ def test_postgres_integrity_errors_are_truthful_and_preserve_the_cause(
     finally:
         event.remove(engine, "before_cursor_execute", fail_session_insert)
         engine.dispose()
+
+
+def test_pending_login_roundtrip_consumes_exactly_once(
+    pending_store: PendingLoginStore,
+) -> None:
+    """A live transaction round-trips once, then its replay is unknown."""
+    pending = _pending()
+    with capture_logs() as logs:
+        created = pending_store.create_pending_login(pending=pending)
+        first = pending_store.pop_pending_login(
+            state=pending.state,
+            browser_binding=pending.browser_binding,
+            now=BASE_TIME + timedelta(seconds=1),
+        )
+        replay = pending_store.pop_pending_login(
+            state=pending.state,
+            browser_binding=pending.browser_binding,
+            now=BASE_TIME + timedelta(seconds=2),
+        )
+    assert created == pending
+    assert first == pending
+    assert replay is None
+    assert [entry["event"] for entry in logs] == [
+        "pending_login.created",
+        "pending_login.consumed",
+        "pending_login.unknown_state",
+    ]
+    secrets = (str(pending.state), str(pending.nonce), str(pending.code_verifier))
+    assert all(secret not in str(entry) for entry in logs for secret in secrets)
+
+
+def test_pending_login_binding_mismatch_does_not_consume(
+    pending_store: PendingLoginStore,
+) -> None:
+    """A wrong browser cookie fails closed without destroying the valid login."""
+    pending = _pending()
+    pending_store.create_pending_login(pending=pending)
+    with capture_logs() as logs:
+        mismatch = pending_store.pop_pending_login(
+            state=pending.state,
+            browser_binding=BrowserBinding("wrong-browser-binding"),
+            now=BASE_TIME,
+        )
+        valid = pending_store.pop_pending_login(
+            state=pending.state,
+            browser_binding=pending.browser_binding,
+            now=BASE_TIME,
+        )
+    assert mismatch is None
+    assert valid == pending
+    assert [entry["event"] for entry in logs] == [
+        "pending_login.unknown_state",
+        "pending_login.consumed",
+    ]
+
+
+def test_pending_login_rejects_a_naive_comparison_time(
+    pending_store: PendingLoginStore,
+) -> None:
+    """Both adapters reject a naive now instead of comparing incompatible values."""
+    pending = _pending()
+    pending_store.create_pending_login(pending=pending)
+    with pytest.raises(PendingLoginPersistenceError, match="timezone-aware"):
+        pending_store.pop_pending_login(
+            state=pending.state,
+            browser_binding=pending.browser_binding,
+            now=BASE_TIME.replace(tzinfo=None),
+        )
+    assert (
+        pending_store.pop_pending_login(
+            state=pending.state,
+            browser_binding=pending.browser_binding,
+            now=BASE_TIME,
+        )
+        == pending
+    )
+
+
+def test_pending_login_duplicate_preserves_the_original(
+    pending_store: PendingLoginStore,
+) -> None:
+    """A differing duplicate state cannot replace the original transaction."""
+    original = _pending()
+    pending_store.create_pending_login(pending=original)
+    duplicate = replace(
+        original,
+        nonce=Nonce("x" * NONCE_LENGTH),
+        code_verifier=CodeVerifier("w" * PKCE_VERIFIER_LENGTH),
+        return_to=ReturnTo("/replacement"),
+    )
+    with capture_logs() as logs, pytest.raises(DuplicatePendingLoginError):
+        pending_store.create_pending_login(pending=duplicate)
+    assert (
+        pending_store.pop_pending_login(
+            state=original.state, browser_binding=original.browser_binding, now=BASE_TIME
+        )
+        == original
+    )
+    assert any(
+        entry["event"] == "pending_login.save.rejected"
+        and entry["log_level"] == "warning"
+        and entry["reason"] == "duplicate_state"
+        for entry in logs
+    )
+    assert all(str(duplicate.nonce) not in str(entry) for entry in logs)
+
+
+def test_pending_login_expiry_boundary_is_exact(pending_store: PendingLoginStore) -> None:
+    """The exact TTL second is expired and consumed; replay becomes unknown."""
+    pending = _pending()
+    pending_store.create_pending_login(pending=pending)
+    expired_at = BASE_TIME + timedelta(seconds=PENDING_LOGIN_TTL_SECONDS)
+    with capture_logs() as logs:
+        assert (
+            pending_store.pop_pending_login(
+                state=pending.state, browser_binding=pending.browser_binding, now=expired_at
+            )
+            is None
+        )
+        assert (
+            pending_store.pop_pending_login(
+                state=pending.state, browser_binding=pending.browser_binding, now=expired_at
+            )
+            is None
+        )
+    assert [entry["event"] for entry in logs] == [
+        "pending_login.expired",
+        "pending_login.unknown_state",
+    ]
+
+
+def test_pending_login_expiry_property_at_every_second() -> None:
+    """Property: at every offset, a transaction is live iff offset < TTL."""
+    store = InMemoryStore()
+    with capture_logs():
+        for delta in range(0, 2 * PENDING_LOGIN_TTL_SECONDS + 1):
+            pending = _pending(state=State(f"state-{delta}"))
+            store.create_pending_login(pending=pending)
+            result = store.pop_pending_login(
+                state=pending.state,
+                browser_binding=pending.browser_binding,
+                now=BASE_TIME + timedelta(seconds=delta),
+            )
+            if delta < PENDING_LOGIN_TTL_SECONDS:
+                assert result == pending, delta
+            else:
+                assert result is None, delta
+
+
+def test_pending_login_concurrent_pop_has_exactly_one_winner(
+    pending_store: PendingLoginStore,
+) -> None:
+    """Concurrent consumers cannot both obtain the same PKCE transaction."""
+    pending = _pending()
+    pending_store.create_pending_login(pending=pending)
+    worker_count = 8
+    barrier = Barrier(worker_count)
+
+    def pop() -> PendingLogin | None:
+        barrier.wait()
+        return pending_store.pop_pending_login(
+            state=pending.state,
+            browser_binding=pending.browser_binding,
+            now=BASE_TIME + timedelta(seconds=1),
+        )
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [executor.submit(pop) for _ in range(worker_count)]
+        results = [future.result() for future in futures]
+    winners = [result for result in results if result is not None]
+    assert winners == [pending]
+
+
+def test_pending_login_create_cleans_expired_transactions(
+    pending_store: PendingLoginStore,
+) -> None:
+    """Creating a live transaction removes older expired rows before insert."""
+    expired = _pending(
+        state=State("expired-state"),
+        created_at=BASE_TIME - timedelta(seconds=2 * PENDING_LOGIN_TTL_SECONDS),
+    )
+    live = _pending(state=State("live-state"))
+    pending_store.create_pending_login(pending=expired)
+    pending_store.create_pending_login(pending=live)
+    with capture_logs() as logs:
+        assert (
+            pending_store.pop_pending_login(
+                state=expired.state, browser_binding=expired.browser_binding, now=BASE_TIME
+            )
+            is None
+        )
+    assert any(entry["event"] == "pending_login.unknown_state" for entry in logs)
+    assert all(entry["event"] != "pending_login.expired" for entry in logs)
+    assert (
+        pending_store.pop_pending_login(
+            state=live.state, browser_binding=live.browser_binding, now=BASE_TIME
+        )
+        == live
+    )
+
+
+def test_memory_pending_login_stores_only_hashes() -> None:
+    """Object-state proof: state and browser binding exist only as hashes."""
+    store = InMemoryStore()
+    pending = _pending(
+        state=State("memory-raw-state"),
+        browser_binding=BrowserBinding("memory-raw-binding"),
+    )
+    store.create_pending_login(pending=pending)
+    object_state = vars(store)
+    stored = next(
+        value
+        for attribute in object_state.values()
+        if isinstance(attribute, dict)
+        for value in attribute.values()
+        if isinstance(value, StoredPendingLogin)
+    )
+    assert stored.state_hash == hash_state(state=pending.state)
+    assert stored.browser_binding_hash == hash_browser_binding(
+        browser_binding=pending.browser_binding
+    )
+    representation = repr(object_state)
+    assert str(pending.state) not in representation
+    assert str(pending.browser_binding) not in representation
+    assert (
+        store.pop_pending_login(
+            state=pending.state,
+            browser_binding=pending.browser_binding,
+            now=BASE_TIME,
+        )
+        == pending
+    )
