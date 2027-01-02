@@ -7,15 +7,20 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import httpx
 import structlog
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from petrichor.infrastructure.oidc_client import HTTP_TIMEOUT_SECONDS, OidcClient
 from petrichor.infrastructure.store.memory import create_in_memory_store
 from petrichor.infrastructure.store.postgres import create_postgres_store
-from petrichor.infrastructure.web.auth_routes import auth_settings
-from petrichor.infrastructure.web.review import ProblemJsonError, register_review_routes
+from petrichor.infrastructure.web.auth_routes import auth_settings, register_auth_routes
+from petrichor.infrastructure.web.review import (
+    ProblemJsonError,
+    register_review_routes,
+)
 from petrichor.models.auth import AuthConfigurationError
 from petrichor.models.primitives import DatabaseUrl
 from petrichor.services import health
@@ -69,6 +74,19 @@ def create_app(
         injected=store is not None,
     )
     register_review_routes(api_router, store=resolved_store)
+    register_auth_routes(
+        api_router,
+        sessions=resolved_store,
+        pending=resolved_store,
+        oidc_client=(
+            OidcClient(
+                issuer=settings.issuer,
+                http_client=httpx.Client(timeout=HTTP_TIMEOUT_SECONDS),
+            )
+            if settings
+            else None
+        ),
+    )
     app.include_router(api_router)
 
     @app.exception_handler(ProblemJsonError)
