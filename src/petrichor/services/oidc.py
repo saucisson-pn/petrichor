@@ -1,25 +1,31 @@
-"""OIDC core logic (RB-19): PKCE and stdlib RS256 validation. Pure."""
+"""OIDC core logic (RB-19): PKCE, RS256 and typed claim validation. Pure."""
 
 import base64
 import binascii
 import hashlib
 import json
 from collections.abc import Callable  # noqa: TC003 - public annotations resolve at runtime
-from typing import NoReturn
+from datetime import datetime  # noqa: TC003 - public annotations resolve at runtime
+from typing import NoReturn, cast
 
 import structlog
 
 from petrichor.models.auth import (
     JWT_ALGORITHM,
+    ClientId,
     CodeChallenge,
     CodeVerifier,
     IdToken,
+    IdTokenClaims,
     InvalidPendingLoginError,
     InvalidTokenError,
+    IssuerUrl,
     JwkExponent,
     JwkModulus,
     Nonce,
+    NumericDate,
     State,
+    Subject,
 )
 
 PKCE_VERIFIER_BYTES = 32
@@ -45,6 +51,9 @@ PKCS1_V1_5_OVERHEAD_BYTES = len(PKCS1_V1_5_PREFIX) + len(PKCS1_V1_5_SEPARATOR_BY
 
 PKCS1_V1_5_MINIMUM_PADDING_BYTES = 8
 """Minimum padding length required by RFC 8017 section 9.2."""
+
+IAT_CLOCK_SKEW_SECONDS = 60
+"""Tolerance for iat slightly in the future (NTP skew)."""
 
 BASE64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 """The unpadded base64url alphabet allowed in compact JWS segments."""
@@ -175,3 +184,110 @@ def rs256_verify(*, jwk_n: JwkModulus, jwk_e: JwkExponent, token: IdToken) -> bo
         return False
     logger.debug("oidc.signature.checked", valid=True)
     return True
+
+
+def _validated_authorized_party(*, claims: dict[str, object]) -> ClientId | None:
+    """Parse the optional azp claim without leaking an untyped value."""
+    value = claims.get("azp")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        _reject_token(event="oidc.claims.rejected", detail="azp must be a string")
+    return ClientId(value)
+
+
+def _validate_audience(
+    *, claims: dict[str, object], client_id: ClientId
+) -> tuple[tuple[ClientId, ...], ClientId | None]:
+    """Validate aud and azp, returning only branded audience values."""
+    audience = claims.get("aud")
+    audiences: tuple[ClientId, ...]
+    if isinstance(audience, str):
+        audiences = (ClientId(audience),)
+    elif isinstance(audience, list):
+        values: list[ClientId] = []
+        for item in audience:
+            if not isinstance(item, str):
+                _reject_token(
+                    event="oidc.claims.rejected",
+                    detail="aud array must contain only strings",
+                )
+            values.append(ClientId(item))
+        audiences = tuple(values)
+    else:
+        _reject_token(event="oidc.claims.rejected", detail="aud missing or not a string/array")
+    authorized_party = _validated_authorized_party(claims=claims)
+    if client_id not in audiences:
+        _reject_token(event="oidc.claims.rejected", detail=f"aud mismatch: {audience!r}")
+    if authorized_party is not None and authorized_party != client_id:
+        _reject_token(event="oidc.claims.rejected", detail="azp mismatch")
+    if len(audiences) > 1 and authorized_party is None:
+        _reject_token(
+            event="oidc.claims.rejected",
+            detail="multi-audience token without azp == client_id",
+        )
+    return audiences, authorized_party
+
+
+def _validate_temporal_claims(
+    *, claims: dict[str, object], now: datetime
+) -> tuple[NumericDate, NumericDate]:
+    """Require integer exp/iat NumericDate values and enforce their time bounds."""
+    expiration = claims.get("exp")
+    if type(expiration) is not int:
+        _reject_token(event="oidc.claims.rejected", detail="exp missing or not an integer")
+    if expiration <= int(now.timestamp()):
+        _reject_token(event="oidc.claims.rejected", detail="token expired")
+    issued_at = claims.get("iat")
+    if type(issued_at) is not int:
+        _reject_token(event="oidc.claims.rejected", detail="iat missing or not an integer")
+    if issued_at > int(now.timestamp()) + IAT_CLOCK_SKEW_SECONDS:
+        _reject_token(event="oidc.claims.rejected", detail="iat in the future")
+    return NumericDate(expiration), NumericDate(issued_at)
+
+
+def validate_id_token(
+    *,
+    token: IdToken,
+    issuer: IssuerUrl,
+    client_id: ClientId,
+    nonce: Nonce,
+    jwk_n: JwkModulus,
+    jwk_e: JwkExponent,
+    now: datetime,
+) -> IdTokenClaims:
+    """Validate the token and parse every consumed claim into its domain type."""
+    if not rs256_verify(jwk_n=jwk_n, jwk_e=jwk_e, token=token):
+        _reject_token(event="oidc.token.rejected", detail="signature verification failed")
+    parts = token.split(".")
+    payload = _decode_json_segment(
+        segment=parts[1],
+        event="oidc.payload.rejected",
+        detail="malformed token: non-JSON payload",
+    )
+    if not isinstance(payload, dict):
+        _reject_token(
+            event="oidc.payload.rejected", detail="malformed token: payload is not a JSON object"
+        )
+    # Justification: the payload is untrusted external JSON, now validated as an
+    # object; every claim access below is type-checked before use.
+    claims = cast("dict[str, object]", payload)
+    if claims.get("iss") != issuer:
+        _reject_token(event="oidc.claims.rejected", detail=f"iss mismatch: {claims.get('iss')!r}")
+    audiences, authorized_party = _validate_audience(claims=claims, client_id=client_id)
+    expiration, issued_at = _validate_temporal_claims(claims=claims, now=now)
+    if claims.get("nonce") != nonce:
+        _reject_token(event="oidc.claims.rejected", detail="nonce mismatch")
+    subject = claims.get("sub")
+    if subject is not None and not isinstance(subject, str):
+        _reject_token(event="oidc.claims.rejected", detail="sub must be a string")
+    logger.debug("oidc.claims.validated")
+    return IdTokenClaims(
+        issuer=issuer,
+        audiences=audiences,
+        authorized_party=authorized_party,
+        subject=Subject(subject) if isinstance(subject, str) else None,
+        expires_at=expiration,
+        issued_at=issued_at,
+        nonce=nonce,
+    )

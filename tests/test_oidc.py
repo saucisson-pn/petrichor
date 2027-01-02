@@ -1,8 +1,9 @@
-"""OIDC PKCE and RS256 tests (RB-19)."""
+"""OIDC PKCE, RS256 and typed claim tests (RB-19)."""
 
 import base64
 import json
 import secrets
+from datetime import datetime, timedelta
 from functools import partial
 
 import pytest
@@ -11,17 +12,27 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from structlog.testing import capture_logs
 
 from petrichor.models.auth import (
+    ClientId,
     CodeVerifier,
     IdToken,
+    IdTokenClaims,
     InvalidPendingLoginError,
     InvalidTokenError,
+    IssuerUrl,
     JwkExponent,
     JwkModulus,
+    Nonce,
+    NumericDate,
+    Subject,
 )
 from petrichor.services import oidc
 
 SIGNATURE_SAMPLE_STRIDE = 17
 SIGNATURE_REPLACEMENT_COUNT = 8
+
+NOW = datetime.fromisoformat("2026-12-06T12:00:00+00:00")
+ISSUER = IssuerUrl("https://auth.linard.fr")
+CLIENT = ClientId("petrichor-web")
 
 
 def _base64url(data: bytes) -> str:
@@ -105,6 +116,30 @@ def test_rs256_rejects_sampled_single_character_tampers(
             )
             tampered_token = IdToken(f"{token.split('.')[0]}.{token.split('.')[1]}.{tampered}")
             assert not oidc.rs256_verify(jwk_n=n, jwk_e=e, token=tampered_token)
+
+
+def test_validate_id_token_rejects_malformed_tokens() -> None:
+    """Malformed tokens raise the typed error, never a raw ValueError/JSONDecodeError."""
+    for bad in (
+        "not-a-jwt",
+        "a.b",
+        "a.b.c.d",
+        "@@.@@.@@",
+        # valid RS256 header, empty payload, bad-padding signature segment:
+        "eyJhbGciOiJSUzI1NiJ9.e30.a",
+        # valid header+payload, bad-padding jwk side is exercised via jwk_n below:
+        "eyJhbGciOiJSUzI1NiJ9.e30.AAAA",
+    ):
+        with pytest.raises(InvalidTokenError):
+            oidc.validate_id_token(
+                token=IdToken(bad),
+                issuer=ISSUER,
+                client_id=CLIENT,
+                nonce=Nonce("n"),
+                jwk_n=JwkModulus("x"),
+                jwk_e=JwkExponent("AQAB"),
+                now=NOW,
+            )
 
 
 def test_rs256_verify_rejects_non_alphabet_signature_characters(
@@ -218,6 +253,33 @@ def test_rs256_verify_rejects_empty_jwk_parameters(
         )
 
 
+def test_validate_id_token_rejects_non_json_payload(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, JwkModulus, JwkExponent],
+) -> None:
+    """A correctly signed token carrying a non-JSON payload raises the typed error."""
+    key, n, e = rsa_keypair
+    encoded_header = _base64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+    encoded_payload = _base64url(b"this is not json")
+    signature = key.sign(
+        f"{encoded_header}.{encoded_payload}".encode(), padding.PKCS1v15(), hashes.SHA256()
+    )
+    token = IdToken(f"{encoded_header}.{encoded_payload}.{_base64url(signature)}")
+    with capture_logs() as logs, pytest.raises(InvalidTokenError):
+        oidc.validate_id_token(
+            token=token,
+            issuer=ISSUER,
+            client_id=CLIENT,
+            nonce=Nonce("n"),
+            jwk_n=n,
+            jwk_e=e,
+            now=NOW,
+        )
+    assert any(
+        entry["event"] == "oidc.payload.rejected" and entry["log_level"] == "warning"
+        for entry in logs
+    )
+
+
 def test_rs256_verify_rejects_non_json_header_constants(
     rsa_keypair: tuple[rsa.RSAPrivateKey, JwkModulus, JwkExponent],
 ) -> None:
@@ -231,6 +293,43 @@ def test_rs256_verify_rejects_non_json_header_constants(
     token = IdToken(f"{encoded_header}.{encoded_payload}.{_base64url(signature)}")
     with pytest.raises(InvalidTokenError):
         oidc.rs256_verify(jwk_n=n, jwk_e=e, token=token)
+
+
+def test_validate_id_token_multi_audience_requires_azp(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, JwkModulus, JwkExponent],
+) -> None:
+    """OIDC Core: a multi-valued aud must carry azp == client_id."""
+    key, n, e = rsa_keypair
+    base = {
+        "iss": ISSUER,
+        "aud": [CLIENT, "other"],
+        "sub": "alice",
+        "exp": int((NOW + timedelta(hours=1)).timestamp()),
+        "iat": int(NOW.timestamp()),
+        "nonce": "nonce-1",
+    }
+    with pytest.raises(InvalidTokenError):
+        token = _id_token(key=key, claims=base)
+        oidc.validate_id_token(
+            token=token,
+            issuer=ISSUER,
+            client_id=CLIENT,
+            nonce=Nonce("nonce-1"),
+            jwk_n=n,
+            jwk_e=e,
+            now=NOW,
+        )
+    token_ok = _id_token(key=key, claims={**base, "azp": CLIENT})
+    claims = oidc.validate_id_token(
+        token=token_ok,
+        issuer=ISSUER,
+        client_id=CLIENT,
+        nonce=Nonce("nonce-1"),
+        jwk_n=n,
+        jwk_e=e,
+        now=NOW,
+    )
+    assert claims.subject == Subject("alice")
 
 
 def test_pkce_s256_rfc7636_vector() -> None:
@@ -255,3 +354,139 @@ def test_rs256_verify_accepts_valid_and_rejects_tampered(
 
 def _id_token(*, key: rsa.RSAPrivateKey, claims: dict[str, object]) -> IdToken:
     return IdToken(_sign(key=key, header={"alg": "RS256", "typ": "JWT"}, payload=claims))
+
+
+def test_validate_id_token_happy_path(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, JwkModulus, JwkExponent],
+) -> None:
+    """A well-formed id_token passes all claim checks."""
+    key, n, e = rsa_keypair
+    token = _id_token(
+        key=key,
+        claims={
+            "iss": ISSUER,
+            "aud": CLIENT,
+            "sub": "alice",
+            "exp": int((NOW + timedelta(hours=1)).timestamp()),
+            "iat": int(NOW.timestamp()),
+            "nonce": "nonce-1",
+        },
+    )
+    with capture_logs() as logs:
+        claims = oidc.validate_id_token(
+            token=token,
+            issuer=ISSUER,
+            client_id=CLIENT,
+            nonce=Nonce("nonce-1"),
+            jwk_n=n,
+            jwk_e=e,
+            now=NOW,
+        )
+    assert any(
+        entry["event"] == "oidc.claims.validated" and entry["log_level"] == "debug"
+        for entry in logs
+    )
+    assert claims == IdTokenClaims(
+        issuer=ISSUER,
+        audiences=(CLIENT,),
+        authorized_party=None,
+        subject=Subject("alice"),
+        expires_at=NumericDate(int((NOW + timedelta(hours=1)).timestamp())),
+        issued_at=NumericDate(int(NOW.timestamp())),
+        nonce=Nonce("nonce-1"),
+    )
+
+
+def test_validate_id_token_narrates_signature_rejection(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, JwkModulus, JwkExponent],
+) -> None:
+    """Signature failure has its own typed error and WARNING narration."""
+    key, n, e = rsa_keypair
+    token = _id_token(key=key, claims={"sub": "alice"})
+    tampered = IdToken(token[:-2] + ("AA" if not token.endswith("AA") else "BB"))
+    with capture_logs() as logs, pytest.raises(InvalidTokenError, match="signature verification"):
+        oidc.validate_id_token(
+            token=tampered,
+            issuer=ISSUER,
+            client_id=CLIENT,
+            nonce=Nonce("nonce-1"),
+            jwk_n=n,
+            jwk_e=e,
+            now=NOW,
+        )
+    assert any(
+        entry["event"] == "oidc.token.rejected" and entry["log_level"] == "warning"
+        for entry in logs
+    )
+
+
+def test_validate_id_token_requires_iat(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, JwkModulus, JwkExponent],
+) -> None:
+    """A signed token without the required iat claim is rejected."""
+    key, n, e = rsa_keypair
+    claims = {
+        "iss": ISSUER,
+        "aud": CLIENT,
+        "sub": "alice",
+        "exp": int((NOW + timedelta(hours=1)).timestamp()),
+        "nonce": "nonce-1",
+    }
+    token = _id_token(key=key, claims=claims)
+    with pytest.raises(InvalidTokenError, match="iat missing"):
+        oidc.validate_id_token(
+            token=token,
+            issuer=ISSUER,
+            client_id=CLIENT,
+            nonce=Nonce("nonce-1"),
+            jwk_n=n,
+            jwk_e=e,
+            now=NOW,
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"iss": "https://evil.example"},
+        {"aud": "other-client"},
+        {"aud": [CLIENT, 7], "azp": CLIENT},
+        {"azp": "other-client"},
+        {"sub": 7},
+        {"extra": float("nan")},
+        {"exp": 1},
+        {"exp": True},
+        {"iat": True},
+        {"iat": int(NOW.timestamp()) + oidc.IAT_CLOCK_SKEW_SECONDS + 1},
+        {"nonce": "wrong"},
+    ],
+)
+def test_validate_id_token_rejects_bad_claims(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, JwkModulus, JwkExponent], override: dict[str, object]
+) -> None:
+    """Bad iss/aud/exp/iat/nonce values each raise the typed error."""
+    key, n, e = rsa_keypair
+    claims = {
+        "iss": ISSUER,
+        "aud": CLIENT,
+        "sub": "alice",
+        "exp": int((NOW + timedelta(hours=1)).timestamp()),
+        "iat": int(NOW.timestamp()),
+        "nonce": "nonce-1",
+    }
+    claims.update(override)
+    token = _id_token(key=key, claims=claims)
+    with capture_logs() as logs, pytest.raises(InvalidTokenError):
+        oidc.validate_id_token(
+            token=token,
+            issuer=ISSUER,
+            client_id=CLIENT,
+            nonce=Nonce("nonce-1"),
+            jwk_n=n,
+            jwk_e=e,
+            now=NOW,
+        )
+    expected_event = "oidc.payload.rejected" if "extra" in override else "oidc.claims.rejected"
+    assert any(
+        entry["event"] == expected_event and entry["log_level"] == "warning" for entry in logs
+    )
