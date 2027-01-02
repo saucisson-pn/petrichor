@@ -9,8 +9,8 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Annotated, NoReturn
 
 import structlog
-from fastapi import APIRouter, Cookie, Query, Response
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, Cookie, Header, Query, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from petrichor.infrastructure.web.review import (
     INTERNAL_ERROR_DETAIL,
@@ -19,6 +19,7 @@ from petrichor.infrastructure.web.review import (
     ProblemJsonError,
 )
 from petrichor.models.auth import (
+    CSRF_HEADER,
     JWT_ALGORITHM,
     LOGIN_BINDING_COOKIE,
     LOGIN_BINDING_COOKIE_PATH,
@@ -33,6 +34,7 @@ from petrichor.models.auth import (
     ClientSecret,
     CodeExchangeError,
     CodeVerifier,
+    CsrfToken,
     DiscoveryDocument,
     DiscoveryError,
     DuplicatePendingLoginError,
@@ -69,6 +71,7 @@ AUTH_SETTINGS_REJECTED_EVENT = "auth.settings.rejected"
 AUTH_SETTINGS_RESOLVED_EVENT = "auth.settings.resolved"
 AUTH_LOGIN_DISCOVERED_EVENT = "auth.login.discovered"
 AUTH_LOGIN_BINDING_COOKIE_SET_EVENT = "auth.login.binding_cookie_set"
+POST_LOGOUT_URI = "https://petrichor.linard.fr/ui/"
 UI_RETURN_PATH = ReturnTo("/ui/")
 """The SPA entry point the login flow returns to (app.py mounts the UI at /ui)."""
 
@@ -261,6 +264,65 @@ def _complete_login(
     return session
 
 
+def _live_session(*, cookie_value: SessionId | None, sessions: SessionStore) -> WebSession | None:
+    """Resolve the session cookie to a live session, or None."""
+    if cookie_value is None:
+        return None
+    return sessions.get_session(session_id=cookie_value, now=datetime.now(UTC))
+
+
+def _csrf_response(*, cookie_value: SessionId | None, sessions: SessionStore) -> Response:
+    """Body of GET /auth/csrf: the live session's token for the same-origin UI."""
+    session = _live_session(cookie_value=cookie_value, sessions=sessions)
+    if session is None:
+        _route_error(
+            status_code=HTTPStatus.UNAUTHORIZED,
+            detail="no live session",
+            event="auth.csrf.rejected",
+            reason="no_live_session",
+        )
+    logger.debug("auth.csrf.issued")
+    return JSONResponse({"csrf_token": str(session.csrf_token)})
+
+
+def _logout_response(
+    *,
+    presented_token: CsrfToken | None,
+    cookie_value: SessionId | None,
+    sessions: SessionStore,
+    oidc_client: OidcProvider,
+) -> Response:
+    """Body of POST /auth/logout: CSRF-checked session destruction + IdP redirect."""
+    session = _live_session(cookie_value=cookie_value, sessions=sessions)
+    if session is None:
+        _route_error(
+            status_code=HTTPStatus.UNAUTHORIZED,
+            detail="no live session",
+            event="auth.logout.rejected",
+            reason="no_live_session",
+        )
+    if presented_token is None or not secrets.compare_digest(
+        str(presented_token), str(session.csrf_token)
+    ):
+        _route_error(
+            status_code=HTTPStatus.FORBIDDEN,
+            detail="invalid CSRF token",
+            event="auth.logout.rejected",
+            reason="invalid_csrf",
+        )
+    discovery = _discovery_document(oidc_client=oidc_client)
+    sessions.delete_session(session_id=session.session_id)
+    url = oidc.build_end_session_url(
+        end_session_endpoint=discovery.end_session_endpoint,
+        id_token_hint=session.id_token,
+        post_logout_redirect_uri=RedirectUri(POST_LOGOUT_URI),
+    )
+    logger.debug("auth.logout.completed")
+    response = RedirectResponse(url, status_code=HTTPStatus.SEE_OTHER)
+    response.delete_cookie(SESSION_COOKIE)
+    return response
+
+
 def _rs256_key(oidc_client: OidcProvider) -> tuple[JwkModulus, JwkExponent]:
     """Extract the RS256 verification key (n, e) from the parsed JWKS."""
     key = next((key for key in oidc_client.jwks().keys if key.alg == JWT_ALGORITHM), None)
@@ -423,3 +485,32 @@ def register_auth_routes(
             max_age=SESSION_TTL_SECONDS,
         )
         return response
+
+    @router_target.get("/auth/csrf")
+    def csrf(
+        petrichor_session: Annotated[SessionId | None, Cookie(alias=SESSION_COOKIE)] = None,
+    ) -> Response:
+        """Return the live session's CSRF token to the same-origin UI (consumed by RB-21)."""
+        if settings is None:
+            raise _auth_unavailable()
+        return _csrf_response(cookie_value=petrichor_session, sessions=sessions)
+
+    @router_target.post("/auth/logout")
+    def logout(
+        csrf_token: Annotated[CsrfToken | None, Header(alias=CSRF_HEADER)] = None,
+        petrichor_session: Annotated[SessionId | None, Cookie(alias=SESSION_COOKIE)] = None,
+    ) -> Response:
+        """RP-initiated logout: POST + session-bound CSRF token (OWASP synchronizer pattern).
+
+        A cross-site form cannot set the custom header, and SameSite=Lax already
+        withholds the cookie on cross-site POSTs; the token check is the primary
+        defense (owner decision 2027-01-02, issue #19 Q2).
+        """
+        if settings is None or oidc_client is None:
+            raise _auth_unavailable()
+        return _logout_response(
+            presented_token=csrf_token,
+            cookie_value=petrichor_session,
+            sessions=sessions,
+            oidc_client=oidc_client,
+        )

@@ -57,6 +57,52 @@ paths:
           $ref: "#/components/responses/Problem"
         "502":
           $ref: "#/components/responses/Problem"
+  /v1/auth/csrf:
+    get:
+      summary: Read the current session's CSRF token
+      parameters:
+        - $ref: "#/components/parameters/SessionCookie"
+      responses:
+        "200":
+          description: The session-bound CSRF token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [csrf_token]
+                properties:
+                  csrf_token:
+                    type: string
+        "401":
+          $ref: "#/components/responses/Problem"
+  /v1/auth/logout:
+    post:
+      summary: Destroy the local session and start RP-initiated logout
+      parameters:
+        - $ref: "#/components/parameters/SessionCookie"
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "303":
+          description: Redirect to the issuer end-session endpoint
+        "401":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "405":
+          description: Logout is POST-only; the Allow header names the supported method
+          headers:
+            Allow:
+              schema:
+                type: string
+                enum: [POST]
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          $ref: "#/components/responses/Problem"
+        "502":
+          $ref: "#/components/responses/Problem"
 components:
   parameters:
     LoginBindingCookie:
@@ -64,6 +110,19 @@ components:
       in: cookie
       required: false
       description: Required to consume the pending login; a missing or mismatched binding receives 400
+      schema:
+        type: string
+    SessionCookie:
+      name: petrichor-session
+      in: cookie
+      required: false
+      schema:
+        type: string
+    CsrfHeader:
+      name: x-csrf-token
+      in: header
+      required: false
+      description: Required with a live session; missing or invalid tokens receive 403, and no live session receives 401
       schema:
         type: string
   responses:

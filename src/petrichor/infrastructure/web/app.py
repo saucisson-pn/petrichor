@@ -14,6 +14,7 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from petrichor.infrastructure.oidc_client import HTTP_TIMEOUT_SECONDS, OidcClient
 from petrichor.infrastructure.store.memory import create_in_memory_store
@@ -35,6 +36,8 @@ from petrichor.models.primitives import DatabaseUrl
 from petrichor.services import health
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from petrichor.services.ports import AppStore
 
 API_PREFIX = "/v1"
@@ -101,7 +104,12 @@ def create_app(
     )
     app.include_router(api_router)
 
-    def _problem_response(*, request: Request, exc: ProblemJsonError) -> JSONResponse:
+    def _problem_response(
+        *,
+        request: Request,
+        exc: ProblemJsonError,
+        headers: Mapping[str, str] | None = None,
+    ) -> JSONResponse:
         """Render one redacted RFC 7807 response and clear callback binding state."""
         response = JSONResponse(
             status_code=exc.status_code,
@@ -112,6 +120,7 @@ def create_app(
                 "detail": exc.detail,
             },
             media_type="application/problem+json",
+            headers=headers,
         )
         if request.url.path == f"{API_PREFIX}/auth/callback":
             response.delete_cookie(
@@ -124,6 +133,16 @@ def create_app(
     def _problem_json_handler(request: Request, exc: ProblemJsonError) -> JSONResponse:
         """Render typed errors as RFC 7807 problem+json."""
         return _problem_response(request=request, exc=exc)
+
+    @app.exception_handler(StarletteHTTPException)
+    def _framework_error_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        """Render framework errors as problem+json and preserve headers such as Allow."""
+        error = ProblemJsonError(
+            status_code=exc.status_code,
+            title=str(exc.detail),
+            detail=str(exc.detail),
+        )
+        return _problem_response(request=request, exc=error, headers=exc.headers)
 
     @app.exception_handler(RequestValidationError)
     def _request_validation_handler(request: Request, _exc: RequestValidationError) -> JSONResponse:

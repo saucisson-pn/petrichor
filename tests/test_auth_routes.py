@@ -1,4 +1,4 @@
-"""Auth-route tests (RB-19): login/callback wiring, cookies, fail-closed 401."""
+"""Auth-route tests (RB-19): login/callback/logout wiring, cookie, fail-closed 401."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from petrichor.infrastructure.store.memory import InMemoryStore
 from petrichor.infrastructure.web import app as app_module
 from petrichor.infrastructure.web.auth_routes import auth_settings, register_auth_routes
 from petrichor.models.auth import (
+    CSRF_HEADER,
     LOGIN_BINDING_COOKIE,
     LOGIN_BINDING_COOKIE_PATH,
     PENDING_LOGIN_TTL_SECONDS,
@@ -211,14 +212,22 @@ def _get(*, client: httpx.AsyncClient, path: str, follow_redirects: bool = False
     return asyncio.run(client.get(path, follow_redirects=follow_redirects))
 
 
-def _assert_problem(response: httpx.Response, *, status_code: int) -> None:
+def _post(
+    *, client: httpx.AsyncClient, path: str, headers: dict[str, str] | None = None
+) -> httpx.Response:
+    return asyncio.run(client.post(path, headers=headers))
+
+
+def _assert_problem(
+    response: httpx.Response, *, status_code: int, title: str = "Invalid request"
+) -> None:
     """Assert the complete RFC 7807 shape shared by every auth error."""
     assert response.status_code == status_code
     assert response.headers["content-type"].startswith("application/problem+json")
     body = response.json()
     assert set(body) == {"type", "title", "status", "detail"}
     assert body["type"] == "about:blank"
-    assert body["title"] == "Invalid request"
+    assert body["title"] == title
     assert body["status"] == status_code
     assert isinstance(body["detail"], str)
 
@@ -266,10 +275,13 @@ def test_fail_closed_401_without_auth_env(monkeypatch: pytest.MonkeyPatch) -> No
         base_url="https://testserver",
         follow_redirects=False,
     )
-    for path in ("/v1/auth/login", "/v1/auth/callback?code=x&state=y"):
+    for path in ("/v1/auth/login", "/v1/auth/callback?code=x&state=y", "/v1/auth/csrf"):
         response = _get(client=client, path=path)
         assert response.status_code == 401, path
         assert response.headers["content-type"].startswith("application/problem+json")
+    response = _post(client=client, path="/v1/auth/logout")
+    assert response.status_code == 401
+    assert response.headers["content-type"].startswith("application/problem+json")
 
 
 def test_auth_settings_parses_branded_fields(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -594,6 +606,164 @@ def test_callback_tampered_token_is_401(
     )
 
 
+def _logged_in_client(
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    rsa_keypair: RsaKeypair,
+) -> tuple[httpx.AsyncClient, InMemoryStore, StubOidcProvider, str, str]:
+    """Log in through the real flow; return client, store, stub, session id, CSRF token."""
+    client, store, stub = _configured_client(monkeypatch=monkeypatch, rsa_keypair=rsa_keypair)
+    query = _login_query(client=client, stub=stub)
+    callback = _get(client=client, path=f"/v1/auth/callback?code=x&state={query['state'][0]}")
+    session_cookie = _cookie_header(response=callback, name=SESSION_COOKIE)
+    session_id = session_cookie.split(";")[0].split("=", 1)[1]
+    client.cookies.set(SESSION_COOKIE, session_id)
+    csrf_response = _get(client=client, path="/v1/auth/csrf")
+    assert csrf_response.status_code == 200
+    return client, store, stub, session_id, csrf_response.json()["csrf_token"]
+
+
+def test_logout_destroys_session_and_redirects(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """POST logout deletes the session and pins both RP-initiated parameters."""
+    client, store, _stub, session_id, token = _logged_in_client(
+        monkeypatch=monkeypatch, rsa_keypair=rsa_keypair
+    )
+    session = store.get_session(session_id=SessionId(session_id), now=datetime.now(UTC))
+    assert session is not None
+    with capture_logs() as logs:
+        response = _post(client=client, path="/v1/auth/logout", headers={CSRF_HEADER: token})
+    assert any(
+        entry["event"] == "auth.logout.completed" and entry["log_level"] == "debug"
+        for entry in logs
+    )
+    assert response.status_code == 303
+    assert response.headers["location"].startswith(DISCOVERY["end_session_endpoint"])
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["id_token_hint"] == [str(session.id_token)]
+    assert query["post_logout_redirect_uri"] == ["https://petrichor.linard.fr/ui/"]
+    assert response.headers["set-cookie"].split(";")[0] in (
+        f"{SESSION_COOKIE}=",
+        f'{SESSION_COOKIE}=""',
+    )
+    assert store.get_session(session_id=SessionId(session_id), now=datetime.now(UTC)) is None
+
+
+def test_logout_discovery_failure_is_502_problem_json(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """An IdP discovery failure on logout uses the documented 502 payload."""
+    client, store, stub, session_id, token = _logged_in_client(
+        monkeypatch=monkeypatch, rsa_keypair=rsa_keypair
+    )
+    stub.fail_discovery = True
+    response = _post(client=client, path="/v1/auth/logout", headers={CSRF_HEADER: token})
+    _assert_problem(response, status_code=502)
+    assert store.get_session(session_id=SessionId(session_id), now=datetime.now(UTC)) is not None
+    assert "set-cookie" not in response.headers
+
+
+def test_logout_without_a_live_session_is_refused_before_discovery(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """A cookieless cross-site POST cannot reach the IdP logout endpoint."""
+    client, _store, stub = _configured_client(monkeypatch=monkeypatch, rsa_keypair=rsa_keypair)
+    stub.fail_discovery = True
+    with capture_logs() as logs:
+        response = _post(client=client, path="/v1/auth/logout")
+    _assert_problem(response, status_code=401)
+    assert "location" not in response.headers
+    assert any(
+        entry["event"] == "auth.logout.rejected"
+        and entry["log_level"] == "warning"
+        and entry["reason"] == "no_live_session"
+        for entry in logs
+    )
+
+
+def test_logout_get_is_not_allowed(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """GET logout is a typed 405 with Allow: POST and cannot destroy the session."""
+    client, store, _stub, session_id, _token = _logged_in_client(
+        monkeypatch=monkeypatch, rsa_keypair=rsa_keypair
+    )
+    response = _get(client=client, path="/v1/auth/logout")
+    _assert_problem(response, status_code=405, title="Method Not Allowed")
+    assert response.json() == {
+        "type": "about:blank",
+        "title": "Method Not Allowed",
+        "status": 405,
+        "detail": "Method Not Allowed",
+    }
+    assert response.headers["allow"] == "POST"
+    assert store.get_session(session_id=SessionId(session_id), now=datetime.now(UTC)) is not None
+
+
+def test_logout_without_csrf_header_is_refused(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """POST logout without the token header is 403 and the session survives."""
+    client, store, _stub, session_id, _token = _logged_in_client(
+        monkeypatch=monkeypatch, rsa_keypair=rsa_keypair
+    )
+    with capture_logs() as logs:
+        response = _post(client=client, path="/v1/auth/logout")
+    assert response.status_code == 403
+    assert any(
+        entry["event"] == "auth.logout.rejected"
+        and entry["log_level"] == "warning"
+        and entry["reason"] == "invalid_csrf"
+        for entry in logs
+    )
+    assert store.get_session(session_id=SessionId(session_id), now=datetime.now(UTC)) is not None
+
+
+def test_logout_with_wrong_csrf_token_is_refused(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """POST logout with a wrong token is 403 and the session survives."""
+    client, store, _stub, session_id, _token = _logged_in_client(
+        monkeypatch=monkeypatch, rsa_keypair=rsa_keypair
+    )
+    response = _post(client=client, path="/v1/auth/logout", headers={CSRF_HEADER: "forged"})
+    assert response.status_code == 403
+    assert store.get_session(session_id=SessionId(session_id), now=datetime.now(UTC)) is not None
+
+
+def test_csrf_endpoint_requires_a_live_session(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """GET /v1/auth/csrf without a session cookie is a narrated 401 problem."""
+    client, _store, _stub = _configured_client(monkeypatch=monkeypatch, rsa_keypair=rsa_keypair)
+    with capture_logs() as logs:
+        response = _get(client=client, path="/v1/auth/csrf")
+    _assert_problem(response, status_code=401)
+    assert any(
+        entry["event"] == "auth.csrf.rejected"
+        and entry["log_level"] == "warning"
+        and entry["reason"] == "no_live_session"
+        for entry in logs
+    )
+
+
+def test_csrf_endpoint_narrates_success_without_logging_the_token(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """The success event is DEBUG and the returned credential never enters the logs."""
+    client, _store, _stub, _session_id, token = _logged_in_client(
+        monkeypatch=monkeypatch, rsa_keypair=rsa_keypair
+    )
+    with capture_logs() as logs:
+        response = _get(client=client, path="/v1/auth/csrf")
+    assert response.status_code == 200
+    assert any(
+        entry["event"] == "auth.csrf.issued" and entry["log_level"] == "debug" for entry in logs
+    )
+    assert all(token not in str(entry) for entry in logs)
+
+
 def test_callback_code_exchange_failure_is_400(
     monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
 ) -> None:
@@ -683,29 +853,35 @@ def test_unexpected_error_is_a_redacted_problem_json_response() -> None:
 
 
 def test_routes_register_on_bare_router() -> None:
-    """register_auth_routes attaches the login endpoints with truthful methods."""
+    """register_auth_routes attaches the four endpoints with truthful methods."""
     router = APIRouter(prefix="/v1")
     store = InMemoryStore()
     register_auth_routes(router, sessions=store, pending=store)
     methods = {route.path: route.methods for route in router.routes if isinstance(route, APIRoute)}
     assert methods["/v1/auth/login"] == {"GET"}
     assert methods["/v1/auth/callback"] == {"GET"}
+    assert methods["/v1/auth/csrf"] == {"GET"}
+    assert methods["/v1/auth/logout"] == {"POST"}
 
 
 def test_openapi_schema_exposes_the_documented_auth_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The generated schema names login/callback and the browser-binding cookie."""
+    """The generated schema names every auth route and its typed input contract."""
     _set_auth_env(monkeypatch)
     application = app_module.create_app(store=InMemoryStore(), ui_dir=None)
     schema = application.openapi()
     assert set(schema["paths"]["/v1/auth/login"]) == {"get"}
     assert set(schema["paths"]["/v1/auth/callback"]) == {"get"}
-    assert "/v1/auth/csrf" not in schema["paths"]
-    assert "/v1/auth/logout" not in schema["paths"]
+    assert set(schema["paths"]["/v1/auth/csrf"]) == {"get"}
+    assert set(schema["paths"]["/v1/auth/logout"]) == {"post"}
     callback = schema["paths"]["/v1/auth/callback"]["get"]
     assert "422" in callback["responses"]
     assert any(
         parameter["name"] == LOGIN_BINDING_COOKIE and parameter["in"] == "cookie"
         for parameter in callback["parameters"]
+    )
+    parameters = schema["paths"]["/v1/auth/logout"]["post"]["parameters"]
+    assert any(
+        parameter["name"] == CSRF_HEADER and parameter["in"] == "header" for parameter in parameters
     )
