@@ -1,4 +1,4 @@
-"""OIDC core logic (RB-19): PKCE, RS256 and typed claim validation. Pure."""
+"""OIDC core logic (RB-19): PKCE, RS256, claims, and endpoint helpers. Pure."""
 
 import base64
 import binascii
@@ -7,14 +7,18 @@ import json
 from collections.abc import Callable  # noqa: TC003 - public annotations resolve at runtime
 from datetime import datetime  # noqa: TC003 - public annotations resolve at runtime
 from typing import NoReturn, cast
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import structlog
 
 from petrichor.models.auth import (
     JWT_ALGORITHM,
+    AuthorizationUrl,
     ClientId,
     CodeChallenge,
     CodeVerifier,
+    EndpointUrl,
+    EndSessionUrl,
     IdToken,
     IdTokenClaims,
     InvalidPendingLoginError,
@@ -24,6 +28,7 @@ from petrichor.models.auth import (
     JwkModulus,
     Nonce,
     NumericDate,
+    RedirectUri,
     State,
     Subject,
 )
@@ -54,6 +59,15 @@ PKCS1_V1_5_MINIMUM_PADDING_BYTES = 8
 
 IAT_CLOCK_SKEW_SECONDS = 60
 """Tolerance for iat slightly in the future (NTP skew)."""
+
+CODE_CHALLENGE_METHOD = "S256"
+"""The PKCE challenge method (RFC 7636)."""
+
+RESPONSE_TYPE_CODE = "code"
+"""The OAuth authorization-code response type (RFC 6749)."""
+
+REQUESTED_SCOPE = "openid profile email"
+"""The claims the app requests in the authorization request."""
 
 BASE64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 """The unpadded base64url alphabet allowed in compact JWS segments."""
@@ -291,3 +305,50 @@ def validate_id_token(
         issued_at=issued_at,
         nonce=nonce,
     )
+
+
+def _endpoint_with_query(*, endpoint: EndpointUrl, parameters: dict[str, str]) -> str:
+    """Append parameters without corrupting an existing query or fragment."""
+    parts = urlsplit(endpoint)
+    query = "&".join(value for value in (parts.query, urlencode(parameters)) if value)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
+def build_authorize_url(
+    *,
+    authorization_endpoint: EndpointUrl,
+    client_id: ClientId,
+    redirect_uri: RedirectUri,
+    state: State,
+    nonce: Nonce,
+    code_challenge: CodeChallenge,
+) -> AuthorizationUrl:
+    """Build the authorization request URL (Auth Code + PKCE)."""
+    parameters = {
+        "response_type": RESPONSE_TYPE_CODE,
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": REQUESTED_SCOPE,
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": code_challenge,
+        "code_challenge_method": CODE_CHALLENGE_METHOD,
+    }
+    logger.debug("oidc.authorize_url.built")
+    return AuthorizationUrl(
+        _endpoint_with_query(endpoint=authorization_endpoint, parameters=parameters)
+    )
+
+
+def build_end_session_url(
+    *,
+    end_session_endpoint: EndpointUrl,
+    id_token_hint: IdToken | None,
+    post_logout_redirect_uri: RedirectUri,
+) -> EndSessionUrl:
+    """Build the RP-initiated logout URL; the hint is omitted when absent."""
+    query: dict[str, str] = {"post_logout_redirect_uri": str(post_logout_redirect_uri)}
+    if id_token_hint is not None:
+        query["id_token_hint"] = str(id_token_hint)
+    logger.debug("oidc.end_session_url.built", hint_present=id_token_hint is not None)
+    return EndSessionUrl(_endpoint_with_query(endpoint=end_session_endpoint, parameters=query))

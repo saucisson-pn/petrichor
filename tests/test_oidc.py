@@ -1,10 +1,11 @@
-"""OIDC PKCE, RS256 and typed claim tests (RB-19)."""
+"""OIDC core tests (RB-19): PKCE, RS256, claims, and endpoint helpers."""
 
 import base64
 import json
 import secrets
 from datetime import datetime, timedelta
 from functools import partial
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from cryptography.hazmat.primitives import hashes
@@ -13,7 +14,9 @@ from structlog.testing import capture_logs
 
 from petrichor.models.auth import (
     ClientId,
+    CodeChallenge,
     CodeVerifier,
+    EndpointUrl,
     IdToken,
     IdTokenClaims,
     InvalidPendingLoginError,
@@ -23,6 +26,8 @@ from petrichor.models.auth import (
     JwkModulus,
     Nonce,
     NumericDate,
+    RedirectUri,
+    State,
     Subject,
 )
 from petrichor.services import oidc
@@ -386,6 +391,7 @@ def test_validate_id_token_happy_path(
         entry["event"] == "oidc.claims.validated" and entry["log_level"] == "debug"
         for entry in logs
     )
+    assert all(str(token) not in str(entry) for entry in logs)
     assert claims == IdTokenClaims(
         issuer=ISSUER,
         audiences=(CLIENT,),
@@ -490,3 +496,111 @@ def test_validate_id_token_rejects_bad_claims(
     assert any(
         entry["event"] == expected_event and entry["log_level"] == "warning" for entry in logs
     )
+
+
+def test_authorize_and_end_session_urls() -> None:
+    """Endpoint builders preserve queries and emit every security parameter."""
+    url = oidc.build_authorize_url(
+        authorization_endpoint=EndpointUrl("https://auth.linard.fr/oauth/v2/authorize?tenant=one"),
+        client_id=CLIENT,
+        redirect_uri=RedirectUri("https://petrichor.linard.fr/v1/auth/callback"),
+        state=State("s"),
+        nonce=Nonce("n"),
+        code_challenge=CodeChallenge("c"),
+    )
+    assert parse_qs(urlsplit(url).query) == {
+        "tenant": ["one"],
+        "response_type": ["code"],
+        "client_id": [CLIENT],
+        "redirect_uri": ["https://petrichor.linard.fr/v1/auth/callback"],
+        "scope": [oidc.REQUESTED_SCOPE],
+        "state": ["s"],
+        "nonce": ["n"],
+        "code_challenge": ["c"],
+        "code_challenge_method": ["S256"],
+    }
+    assert url.count("?") == 1
+    end = oidc.build_end_session_url(
+        end_session_endpoint=EndpointUrl("https://auth.linard.fr/oauth/v2/logout?tenant=one"),
+        id_token_hint=IdToken("tok"),
+        post_logout_redirect_uri=RedirectUri("https://petrichor.linard.fr/ui/"),
+    )
+    assert parse_qs(urlsplit(end).query) == {
+        "tenant": ["one"],
+        "id_token_hint": ["tok"],
+        "post_logout_redirect_uri": ["https://petrichor.linard.fr/ui/"],
+    }
+    without_hint = oidc.build_end_session_url(
+        end_session_endpoint=EndpointUrl("https://auth.linard.fr/oauth/v2/logout?tenant=one"),
+        id_token_hint=None,
+        post_logout_redirect_uri=RedirectUri("https://petrichor.linard.fr/ui/"),
+    )
+    assert "id_token_hint" not in parse_qs(urlsplit(without_hint).query)
+    assert without_hint.count("?") == 1
+
+
+def test_oidc_sections_narrate_events(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, JwkModulus, JwkExponent],
+) -> None:
+    """Success narrates DEBUG; every rejected credential narrates WARNING."""
+    key, n, e = rsa_keypair
+    token = _id_token(
+        key=key,
+        claims={
+            "iss": ISSUER,
+            "aud": CLIENT,
+            "sub": "alice",
+            "exp": int((NOW + timedelta(hours=1)).timestamp()),
+            "iat": int(NOW.timestamp()),
+            "nonce": "nonce-1",
+        },
+    )
+    with capture_logs() as logs:
+        assert oidc.rs256_verify(jwk_n=n, jwk_e=e, token=token)
+    assert any(
+        entry["event"] == "oidc.signature.checked"
+        and entry["log_level"] == "debug"
+        and entry["valid"] is True
+        for entry in logs
+    )
+    tampered = IdToken(token[:-2] + ("AA" if not token.endswith("AA") else "BB"))
+    with capture_logs() as logs:
+        assert not oidc.rs256_verify(jwk_n=n, jwk_e=e, token=tampered)
+    assert any(
+        entry["event"] == "oidc.signature.rejected" and entry["log_level"] == "warning"
+        for entry in logs
+    )
+    wrong_alg = IdToken(
+        _sign(key=key, header={"alg": "HS256", "typ": "JWT"}, payload={"sub": "alice"})
+    )
+    with capture_logs() as logs:
+        assert not oidc.rs256_verify(jwk_n=n, jwk_e=e, token=wrong_alg)
+    assert any(
+        entry["event"] == "oidc.signature.unexpected_alg" and entry["log_level"] == "warning"
+        for entry in logs
+    )
+    with capture_logs() as logs:
+        oidc.build_authorize_url(
+            authorization_endpoint=EndpointUrl("https://auth.linard.fr/oauth/v2/authorize"),
+            client_id=CLIENT,
+            redirect_uri=RedirectUri("https://petrichor.linard.fr/v1/auth/callback"),
+            state=State("s"),
+            nonce=Nonce("n"),
+            code_challenge=CodeChallenge("c"),
+        )
+        oidc.build_end_session_url(
+            end_session_endpoint=EndpointUrl("https://auth.linard.fr/oauth/v2/logout"),
+            id_token_hint=None,
+            post_logout_redirect_uri=RedirectUri("https://petrichor.linard.fr/ui/"),
+        )
+        oidc.build_end_session_url(
+            end_session_endpoint=EndpointUrl("https://auth.linard.fr/oauth/v2/logout"),
+            id_token_hint=IdToken("tok"),
+            post_logout_redirect_uri=RedirectUri("https://petrichor.linard.fr/ui/"),
+        )
+    events = [entry["event"] for entry in logs]
+    assert "oidc.authorize_url.built" in events
+    hint_flags = [
+        entry["hint_present"] for entry in logs if entry["event"] == "oidc.end_session_url.built"
+    ]
+    assert hint_flags == [False, True]
