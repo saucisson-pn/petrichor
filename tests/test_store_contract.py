@@ -7,7 +7,7 @@ when DATABASE_URL is set (CI provides a postgres service).
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from threading import Barrier
 from typing import TYPE_CHECKING
 
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
     from petrichor.services.ports import ReviewVerdictStore
 
-BASE_TIME = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
+BASE_TIME = datetime.fromisoformat("2026-12-06T12:00:00+00:00")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 DEFAULT_SESSION_ID = SessionId("abc123")
 
@@ -68,7 +68,7 @@ def store(
     yield backend
 
 
-def _verdict(pull_request_number: int = 1, created_at: datetime = BASE_TIME) -> ReviewVerdict:
+def _verdict(*, pull_request_number: int = 1, created_at: datetime = BASE_TIME) -> ReviewVerdict:
     return ReviewVerdict(
         verdict_id=uuid.uuid4(),
         created_at=created_at,
