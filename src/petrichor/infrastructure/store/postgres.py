@@ -11,25 +11,44 @@ from sqlalchemy import RowMapping, create_engine, delete, insert, select
 from sqlalchemy.exc import IntegrityError
 
 from petrichor.infrastructure.store.migration_schema import SQLITE_DIALECT_NAME
-from petrichor.infrastructure.store.schema import review_verdicts, sessions
+from petrichor.infrastructure.store.schema import (
+    pending_logins,
+    review_verdicts,
+    sessions,
+)
 from petrichor.models.auth import (
     AuthError,
+    BrowserBindingHash,
+    CodeVerifier,
     CsrfToken,
+    DuplicatePendingLoginError,
     DuplicateSessionError,
     IdToken,
+    Nonce,
+    PendingLogin,
+    PendingLoginPersistenceError,
+    ReturnTo,
     SessionId,
     SessionPersistenceError,
+    StateHash,
+    StoredPendingLogin,
     Subject,
     WebSession,
 )
 from petrichor.models.migrations import (
+    BROWSER_BINDING_HASH_COLUMN,
+    CODE_VERIFIER_COLUMN,
     CREATED_AT_COLUMN,
     CSRF_TOKEN_COLUMN,
     EXPIRES_AT_COLUMN,
     ID_TOKEN_COLUMN,
+    NONCE_COLUMN,
+    PENDING_LOGINS_TABLE_NAME,
     POSTGRES_PRIMARY_KEY_SUFFIX,
+    RETURN_TO_COLUMN,
     SESSION_ID_COLUMN,
     SESSIONS_TABLE_NAME,
+    STATE_HASH_COLUMN,
     SUBJECT_COLUMN,
 )
 from petrichor.models.verdict import (
@@ -39,10 +58,17 @@ from petrichor.models.verdict import (
     ReviewVerdict,
     VerdictKind,
 )
+from petrichor.services.sessions import (
+    hash_browser_binding,
+    hash_pending_login,
+    hash_state,
+    restore_pending_login,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
+    from petrichor.models.auth import BrowserBinding, State
     from petrichor.models.primitives import DatabaseUrl
 
 ALLOWED_SCHEMES = ("postgresql", "postgresql+pg8000")
@@ -103,6 +129,25 @@ def _raise_session_integrity_error(*, error: IntegrityError) -> NoReturn:
     raise SessionPersistenceError("session write violated a database constraint") from error
 
 
+def _raise_pending_login_integrity_error(*, error: IntegrityError) -> NoReturn:
+    """Map only a pending-login primary-key race to its duplicate error."""
+    if _is_unique_violation(
+        error=error,
+        table_name=PENDING_LOGINS_TABLE_NAME,
+        column_name=STATE_HASH_COLUMN,
+    ):
+        logger.warning("pending_login.save.rejected", reason="duplicate_state")
+        raise DuplicatePendingLoginError("pending login state already exists") from error
+    logger.warning(
+        "pending_login.save.rejected",
+        reason="integrity_error",
+        error_type=type(error.orig).__name__,
+    )
+    raise PendingLoginPersistenceError(
+        "pending login write violated a database constraint"
+    ) from error
+
+
 def _row_datetime(
     *,
     value: object,
@@ -135,6 +180,31 @@ def _persistence_datetime(
     if dialect_name == SQLITE_DIALECT_NAME:
         return value.astimezone(UTC).replace(tzinfo=None)
     return value
+
+
+def _row_to_stored_pending_login(*, mapping: RowMapping, dialect_name: str) -> StoredPendingLogin:
+    """Map a consumed row to its hashes-only at-rest domain shape."""
+    created_at = _row_datetime(
+        value=mapping[CREATED_AT_COLUMN],
+        field_name=CREATED_AT_COLUMN,
+        dialect_name=dialect_name,
+        error_type=PendingLoginPersistenceError,
+    )
+    expires_at = _row_datetime(
+        value=mapping[EXPIRES_AT_COLUMN],
+        field_name=EXPIRES_AT_COLUMN,
+        dialect_name=dialect_name,
+        error_type=PendingLoginPersistenceError,
+    )
+    return StoredPendingLogin(
+        state_hash=StateHash(str(mapping[STATE_HASH_COLUMN])),
+        browser_binding_hash=BrowserBindingHash(str(mapping[BROWSER_BINDING_HASH_COLUMN])),
+        nonce=Nonce(str(mapping[NONCE_COLUMN])),
+        code_verifier=CodeVerifier(str(mapping[CODE_VERIFIER_COLUMN])),
+        return_to=ReturnTo(str(mapping[RETURN_TO_COLUMN])),
+        created_at=created_at,
+        expires_at=expires_at,
+    )
 
 
 class PostgresStore:
@@ -254,6 +324,77 @@ class PostgresStore:
                 delete(sessions).where(sessions.c.session_id == str(session_id))
             )
         logger.debug("session.deleted", existed=result.rowcount > 0)
+
+    def create_pending_login(self, *, pending: PendingLogin) -> PendingLogin:
+        """Clean expired rows and insert one hashes-only transaction atomically."""
+        stored = hash_pending_login(pending=pending)
+        created_at = _persistence_datetime(
+            value=stored.created_at,
+            field_name=CREATED_AT_COLUMN,
+            dialect_name=self._engine.dialect.name,
+            error_type=PendingLoginPersistenceError,
+        )
+        expires_at = _persistence_datetime(
+            value=stored.expires_at,
+            field_name=EXPIRES_AT_COLUMN,
+            dialect_name=self._engine.dialect.name,
+            error_type=PendingLoginPersistenceError,
+        )
+        try:
+            with self._engine.begin() as connection:
+                expired = connection.execute(
+                    delete(pending_logins).where(pending_logins.c.expires_at <= created_at)
+                )
+                connection.execute(
+                    insert(pending_logins).values(
+                        state_hash=str(stored.state_hash),
+                        browser_binding_hash=str(stored.browser_binding_hash),
+                        nonce=str(stored.nonce),
+                        code_verifier=str(stored.code_verifier),
+                        return_to=str(stored.return_to),
+                        created_at=created_at,
+                        expires_at=expires_at,
+                    )
+                )
+        except IntegrityError as error:
+            _raise_pending_login_integrity_error(error=error)
+        logger.debug("pending_login.created", expired_removed=expired.rowcount)
+        return pending
+
+    def pop_pending_login(
+        self, *, state: State, browser_binding: BrowserBinding, now: datetime
+    ) -> PendingLogin | None:
+        """Consume one browser-bound row with a single atomic DELETE RETURNING."""
+        if now.tzinfo is None:
+            raise PendingLoginPersistenceError("now must be timezone-aware")
+        statement = (
+            delete(pending_logins)
+            .where(pending_logins.c.state_hash == str(hash_state(state=state)))
+            .where(
+                pending_logins.c.browser_binding_hash
+                == str(hash_browser_binding(browser_binding=browser_binding))
+            )
+            .returning(pending_logins)
+        )
+        with self._engine.begin() as connection:
+            row = connection.execute(statement).first()
+        if row is None:
+            logger.warning("pending_login.unknown_state")
+            return None
+        stored = _row_to_stored_pending_login(
+            mapping=row._mapping,
+            dialect_name=self._engine.dialect.name,
+        )
+        pending = restore_pending_login(
+            stored=stored,
+            state=state,
+            browser_binding=browser_binding,
+        )
+        if pending.expires_at <= now:
+            logger.warning("pending_login.expired")
+            return None
+        logger.debug("pending_login.consumed")
+        return pending
 
 
 def create_postgres_store(*, database_url: DatabaseUrl) -> PostgresStore:

@@ -22,7 +22,7 @@ from structlog.testing import capture_logs
 from petrichor.infrastructure.store.memory import InMemoryStore
 from petrichor.infrastructure.store.migration_schema import POSTGRESQL_DIALECT_NAME
 from petrichor.infrastructure.store.postgres import PostgresStore
-from petrichor.infrastructure.store.schema import review_verdicts
+from petrichor.infrastructure.store.schema import pending_logins, review_verdicts
 from petrichor.infrastructure.store.schema import sessions as sessions_table
 from petrichor.models.auth import (
     NONCE_LENGTH,
@@ -156,10 +156,20 @@ def session_store(
     yield backend
 
 
-@pytest.fixture
-def pending_store() -> Generator[PendingLoginStore]:
-    """Build the in-memory pending-login backend for each test."""
-    yield InMemoryStore()
+@pytest.fixture(params=["memory", "postgres"])
+def pending_store(
+    request: pytest.FixtureRequest, pg_engine: Engine | None
+) -> Generator[PendingLoginStore]:
+    """Build one pending-login backend per test with an isolated table."""
+    if request.param == "memory":
+        yield InMemoryStore()
+        return
+    if pg_engine is None:
+        pytest.skip("DATABASE_URL not set: PostgreSQL backend not probed")
+    backend: PendingLoginStore = PostgresStore(engine=pg_engine)
+    with pg_engine.begin() as connection:
+        connection.execute(delete(pending_logins))
+    yield backend
 
 
 def _session(*, session_id: SessionId = DEFAULT_SESSION_ID) -> WebSession:
@@ -624,6 +634,36 @@ def test_pending_login_create_cleans_expired_transactions(
     )
 
 
+def test_pending_login_stores_only_hashes_across_instances(tmp_path: Path) -> None:
+    """Two store instances share the row; raw state and cookie never appear at rest."""
+    engine = create_engine(f"sqlite:///{tmp_path}/pending-logins.db")
+    pending_logins.create(bind=engine, checkfirst=True)
+    try:
+        first_store = PostgresStore(engine=engine)
+        second_store = PostgresStore(engine=engine)
+        pending = _pending(state=State("raw-state-sentinel"))
+        first_store.create_pending_login(pending=pending)
+        with engine.connect() as connection:
+            row = connection.execute(select(pending_logins)).one()
+        mapping = row._mapping
+        assert mapping["state_hash"] == hash_state(state=pending.state)
+        assert mapping["browser_binding_hash"] == hash_browser_binding(
+            browser_binding=pending.browser_binding
+        )
+        assert str(pending.state) not in str(mapping)
+        assert str(pending.browser_binding) not in str(mapping)
+        assert (
+            second_store.pop_pending_login(
+                state=pending.state, browser_binding=pending.browser_binding, now=BASE_TIME
+            )
+            == pending
+        )
+        with engine.connect() as connection:
+            assert connection.execute(select(pending_logins)).all() == []
+    finally:
+        engine.dispose()
+
+
 def test_memory_pending_login_stores_only_hashes() -> None:
     """Object-state proof: state and browser binding exist only as hashes."""
     store = InMemoryStore()
@@ -655,3 +695,80 @@ def test_memory_pending_login_stores_only_hashes() -> None:
         )
         == pending
     )
+
+
+def test_sqlite_pending_datetimes_are_normalized_to_utc(tmp_path: Path) -> None:
+    """A +02:00 expiry is 10:10Z, so an 11:00Z callback must be expired."""
+    engine = create_engine(f"sqlite:///{tmp_path}/pending-offset.db")
+    pending_logins.create(bind=engine, checkfirst=True)
+    try:
+        store = PostgresStore(engine=engine)
+        pending = _pending(created_at=datetime.fromisoformat("2026-12-06T12:00:00+02:00"))
+        store.create_pending_login(pending=pending)
+        with capture_logs() as logs:
+            result = store.pop_pending_login(
+                state=pending.state,
+                browser_binding=pending.browser_binding,
+                now=datetime.fromisoformat("2026-12-06T11:00:00+00:00"),
+            )
+        assert result is None
+        assert any(entry["event"] == "pending_login.expired" for entry in logs)
+    finally:
+        engine.dispose()
+
+
+def test_pending_login_postgres_instances_share_transactions(
+    pg_engine: Engine | None,
+) -> None:
+    """The real PostgreSQL backend shares pending transactions across instances."""
+    if pg_engine is None:
+        pytest.skip("DATABASE_URL not set: PostgreSQL backend not probed")
+    with pg_engine.begin() as connection:
+        connection.execute(delete(pending_logins))
+    first_store = PostgresStore(engine=pg_engine)
+    second_store = PostgresStore(engine=pg_engine)
+    pending = _pending(state=State("shared-postgres-state"))
+    first_store.create_pending_login(pending=pending)
+    assert (
+        second_store.pop_pending_login(
+            state=pending.state, browser_binding=pending.browser_binding, now=BASE_TIME
+        )
+        == pending
+    )
+
+
+def test_pending_login_non_duplicate_integrity_error_is_truthful(tmp_path: Path) -> None:
+    """A pending-login NOT NULL failure is not misreported as a duplicate state."""
+    engine = create_engine(f"sqlite:///{tmp_path}/pending-integrity.db")
+    pending_logins.create(bind=engine, checkfirst=True)
+    origin = sqlite3.IntegrityError("NOT NULL constraint failed: pending_logins.nonce")
+
+    def fail_pending_insert(
+        connection: object,
+        cursor: object,
+        statement: str,
+        parameters: DbapiParameters,
+        context: object,
+        executemany: bool,
+    ) -> None:
+        if statement.startswith("INSERT INTO pending_logins"):
+            raise IntegrityError(statement, parameters, origin)
+
+    event.listen(engine, "before_cursor_execute", fail_pending_insert)
+    try:
+        store = PostgresStore(engine=engine)
+        with capture_logs() as logs, pytest.raises(PendingLoginPersistenceError) as caught:
+            store.create_pending_login(pending=_pending())
+        cause = caught.value.__cause__
+        assert isinstance(cause, IntegrityError)
+        assert cause.orig is origin
+        assert any(
+            entry["event"] == "pending_login.save.rejected"
+            and entry["log_level"] == "warning"
+            and entry["reason"] == "integrity_error"
+            for entry in logs
+        )
+        assert all(str(origin) not in str(entry) for entry in logs)
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_pending_insert)
+        engine.dispose()
