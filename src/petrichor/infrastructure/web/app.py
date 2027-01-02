@@ -4,12 +4,14 @@ The API serves under /v1/ and the built frontend under /ui/ (no URL gap).
 """
 
 import os
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
 import structlog
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -21,7 +23,11 @@ from petrichor.infrastructure.web.review import (
     ProblemJsonError,
     register_review_routes,
 )
-from petrichor.models.auth import AuthConfigurationError
+from petrichor.models.auth import (
+    LOGIN_BINDING_COOKIE,
+    LOGIN_BINDING_COOKIE_PATH,
+    AuthConfigurationError,
+)
 from petrichor.models.primitives import DatabaseUrl
 from petrichor.services import health
 
@@ -33,6 +39,9 @@ UI_PREFIX = "/ui"
 DEFAULT_UI_DIR = Path(__file__).resolve().parents[4] / "web" / "dist"
 APP_STORE_SELECTED_EVENT = "app.store.selected"
 APP_STORE_REJECTED_EVENT = "app.store.rejected"
+APP_REQUEST_VALIDATION_REJECTED_EVENT = "app.request.validation_rejected"
+VALIDATION_STATUS = HTTPStatus.UNPROCESSABLE_ENTITY
+VALIDATION_DETAIL = "Request validation failed."
 
 logger = structlog.get_logger(__name__)
 
@@ -89,10 +98,9 @@ def create_app(
     )
     app.include_router(api_router)
 
-    @app.exception_handler(ProblemJsonError)
-    def _problem_json_handler(_request: Request, exc: ProblemJsonError) -> JSONResponse:
-        """Render typed errors as RFC 7807 problem+json."""
-        return JSONResponse(
+    def _problem_response(*, request: Request, exc: ProblemJsonError) -> JSONResponse:
+        """Render one redacted RFC 7807 response and clear callback binding state."""
+        response = JSONResponse(
             status_code=exc.status_code,
             content={
                 "type": "about:blank",
@@ -102,6 +110,24 @@ def create_app(
             },
             media_type="application/problem+json",
         )
+        if request.url.path == f"{API_PREFIX}/auth/callback":
+            response.delete_cookie(
+                key=LOGIN_BINDING_COOKIE,
+                path=LOGIN_BINDING_COOKIE_PATH,
+            )
+        return response
+
+    @app.exception_handler(ProblemJsonError)
+    def _problem_json_handler(request: Request, exc: ProblemJsonError) -> JSONResponse:
+        """Render typed errors as RFC 7807 problem+json."""
+        return _problem_response(request=request, exc=exc)
+
+    @app.exception_handler(RequestValidationError)
+    def _request_validation_handler(request: Request, _exc: RequestValidationError) -> JSONResponse:
+        """Reject invalid input without serializing codes, state, cookies or CSRF values."""
+        logger.warning(APP_REQUEST_VALIDATION_REJECTED_EVENT, reason="invalid_request")
+        error = ProblemJsonError(status_code=VALIDATION_STATUS, detail=VALIDATION_DETAIL)
+        return _problem_response(request=request, exc=error)
 
     if ui_dir is not None and ui_dir.is_dir():
         app.mount(UI_PREFIX, StaticFiles(directory=ui_dir, html=True), name="ui")

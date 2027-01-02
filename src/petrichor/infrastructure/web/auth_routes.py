@@ -6,9 +6,10 @@ import os
 import secrets
 from datetime import UTC, datetime
 from http import HTTPStatus
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Annotated, NoReturn
 
 import structlog
+from fastapi import APIRouter, Cookie, Query, Response
 from fastapi.responses import RedirectResponse
 
 from petrichor.infrastructure.web.review import (
@@ -18,9 +19,14 @@ from petrichor.infrastructure.web.review import (
     ProblemJsonError,
 )
 from petrichor.models.auth import (
+    JWT_ALGORITHM,
     LOGIN_BINDING_COOKIE,
     LOGIN_BINDING_COOKIE_PATH,
     PENDING_LOGIN_TTL_SECONDS,
+    SESSION_COOKIE,
+    SESSION_ID_BYTES,
+    SESSION_TTL_SECONDS,
+    AuthorizationCode,
     AuthSettings,
     BrowserBinding,
     ClientId,
@@ -31,18 +37,19 @@ from petrichor.models.auth import (
     DuplicatePendingLoginError,
     InvalidPendingLoginError,
     IssuerUrl,
+    JwkExponent,
+    JwkModulus,
     Nonce,
     RedirectUri,
     ReturnTo,
+    SessionId,
     State,
 )
 from petrichor.services import oidc
 from petrichor.services import sessions as session_service
 
 if TYPE_CHECKING:
-    from fastapi import APIRouter
-
-    from petrichor.models.auth import PendingLogin
+    from petrichor.models.auth import PendingLogin, WebSession
     from petrichor.services.ports import OidcProvider, PendingLoginStore, SessionStore
 
 logger = structlog.get_logger(__name__)
@@ -67,9 +74,19 @@ def _random_bytes() -> bytes:
     return secrets.token_bytes(oidc.PKCE_VERIFIER_BYTES)
 
 
+def _csrf_bytes() -> bytes:
+    """Read exactly the entropy length required by the CSRF token contract."""
+    return secrets.token_bytes(session_service.CSRF_TOKEN_BYTES)
+
+
 def _browser_binding_bytes() -> bytes:
     """Read the entropy required for the initiating-browser login cookie."""
     return secrets.token_bytes(session_service.BROWSER_BINDING_BYTES)
+
+
+def _new_session_id() -> SessionId:
+    """Generate a full-length opaque session id from the boundary entropy source."""
+    return SessionId(secrets.token_hex(SESSION_ID_BYTES))
 
 
 def auth_settings() -> AuthSettings | None:
@@ -151,6 +168,63 @@ def _discovery_document(*, oidc_client: OidcProvider) -> DiscoveryDocument:
         )
 
 
+def _complete_login(
+    *,
+    oidc_client: OidcProvider,
+    sessions: SessionStore,
+    settings: AuthSettings,
+    pending_login: PendingLogin,
+    code: AuthorizationCode,
+    now: datetime,
+) -> WebSession:
+    """Exchange the code, validate the id_token, create the server-side session."""
+    id_token = oidc_client.exchange_code(
+        code=code,
+        code_verifier=pending_login.code_verifier,
+        redirect_uri=settings.redirect_uri,
+        client_id=settings.client_id,
+        client_secret=settings.client_secret,
+    )
+    logger.debug("auth.code_exchanged")
+    jwk_n, jwk_e = _rs256_key(oidc_client)
+    claims = oidc.validate_id_token(
+        token=id_token,
+        issuer=settings.issuer,
+        client_id=settings.client_id,
+        nonce=pending_login.nonce,
+        jwk_n=jwk_n,
+        jwk_e=jwk_e,
+        now=now,
+    )
+    logger.debug("auth.token_validated")
+    subject = claims.subject
+    if subject is None:
+        _route_error(
+            status_code=HTTPStatus.BAD_GATEWAY,
+            detail="id_token carries no subject",
+            event="auth.callback.rejected",
+            reason="missing_subject",
+        )
+    session = session_service.create_session(
+        store=sessions,
+        subject=subject,
+        id_token=id_token,
+        session_id=_new_session_id(),
+        csrf_token=session_service.generate_csrf_token(entropy=_csrf_bytes),
+        now=now,
+    )
+    logger.debug("auth.session.created")
+    return session
+
+
+def _rs256_key(oidc_client: OidcProvider) -> tuple[JwkModulus, JwkExponent]:
+    """Extract the RS256 verification key (n, e) from the parsed JWKS."""
+    key = next((key for key in oidc_client.jwks().keys if key.alg == JWT_ALGORITHM), None)
+    if key is None:
+        raise DiscoveryError("JWKS carries no usable RS256 key")
+    return key.n, key.e
+
+
 def _create_pending_transaction(
     *,
     pending: PendingLoginStore,
@@ -188,6 +262,28 @@ def _create_pending_transaction(
     return transaction
 
 
+def _consume_pending_transaction(
+    *,
+    pending: PendingLoginStore,
+    state: State,
+    browser_binding: BrowserBinding | None,
+    now: datetime,
+) -> PendingLogin | None:
+    """Require the browser cookie before atomically consuming the transaction."""
+    if browser_binding is None:
+        _route_error(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="missing login binding",
+            event="auth.callback.rejected",
+            reason="missing_browser_binding",
+        )
+    return pending.pop_pending_login(
+        state=state,
+        browser_binding=browser_binding,
+        now=now,
+    )
+
+
 def register_auth_routes(
     router_target: APIRouter,
     *,
@@ -199,7 +295,7 @@ def register_auth_routes(
     settings = auth_settings()
 
     @router_target.get("/auth/login")
-    def login() -> RedirectResponse:
+    def login() -> Response:
         """Start the Authorization Code + PKCE flow."""
         if settings is None or oidc_client is None:
             raise _auth_unavailable()
@@ -238,4 +334,48 @@ def register_auth_routes(
             path=LOGIN_BINDING_COOKIE_PATH,
         )
         logger.debug(AUTH_LOGIN_BINDING_COOKIE_SET_EVENT)
+        return response
+
+    @router_target.get("/auth/callback")
+    def callback(
+        code: Annotated[AuthorizationCode, Query(...)],
+        state: Annotated[State, Query(...)],
+        login_binding: Annotated[BrowserBinding | None, Cookie(alias=LOGIN_BINDING_COOKIE)] = None,
+    ) -> Response:
+        """Exchange the code, validate the id_token, create the session, set the cookie."""
+        if settings is None or oidc_client is None:
+            raise _auth_unavailable()
+        now = datetime.now(UTC)
+        pending_login = _consume_pending_transaction(
+            pending=pending,
+            state=state,
+            browser_binding=login_binding,
+            now=now,
+        )
+        if pending_login is None:
+            raise ProblemJsonError(
+                status_code=HTTPStatus.BAD_REQUEST, detail="unknown or expired state"
+            )
+        session = _complete_login(
+            oidc_client=oidc_client,
+            sessions=sessions,
+            settings=settings,
+            pending_login=pending_login,
+            code=code,
+            now=now,
+        )
+        logger.debug("auth.callback.completed", subject=session.subject)
+        response = RedirectResponse(pending_login.return_to, status_code=HTTPStatus.SEE_OTHER)
+        response.delete_cookie(
+            key=LOGIN_BINDING_COOKIE,
+            path=LOGIN_BINDING_COOKIE_PATH,
+        )
+        response.set_cookie(
+            key=SESSION_COOKIE,
+            value=str(session.session_id),
+            httponly=True,
+            samesite="lax",
+            secure=True,
+            max_age=SESSION_TTL_SECONDS,
+        )
         return response
