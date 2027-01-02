@@ -11,7 +11,7 @@ request opens.
 | Number | Decision | Drafted at | Status |
 | ------ | -------- | ---------- | ------ |
 | 0100 | Instance adaptation of the gabarit mechanics (this seed) | RB-01 | draft |
-| 0101 | OIDC web authentication (re-carried from original ADR-0109) | RB-19 | reserved |
+| 0101 | OIDC web authentication (re-carried from original ADR-0109) | RB-19 | draft |
 | 0102 | React/Vite front (original ADR-0101) | RB-03 | reserved |
 | 0103 | Containerization (original ADR-0102) | RB-06 | reserved |
 | 0104 | VPS deployment model (original ADR-0103) | RB-08 | reserved |
@@ -28,7 +28,7 @@ request opens.
 Correspondence with the original repository's project ADRs (old to new):
 original ADR-0100 (Source layout) is reserved at 0113; original ADRs
 0101-0108 map to 0102-0109; original ADR-0109 (OIDC web authentication)
-is reserved at 0101 under the regularization note below, and 0110 is
+is drafted at 0101 under the regularization note below, and 0110 is
 released. Content is updated only where the new naming or a deliberate
 divergence (PostgreSQL stores, review protocol, deployment model) requires it.
 
