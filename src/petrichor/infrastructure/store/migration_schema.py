@@ -12,7 +12,9 @@ from petrichor.models.migrations import (
     CREATED_AT_COLUMN,
     EXPIRES_AT_COLUMN,
     ID_TOKEN_COLUMN,
+    POSTGRES_PRIMARY_KEY_SUFFIX,
     SESSION_ID_COLUMN,
+    SESSIONS_TABLE_NAME,
     SUBJECT_COLUMN,
     MigrationSchemaError,
 )
@@ -41,6 +43,12 @@ def reject_migration_schema(*, event: str, detail: str) -> NoReturn:
     """Narrate a safe schema-contract category and raise its typed error."""
     logger.warning(event, reason=detail)
     raise MigrationSchemaError(detail)
+
+
+def _reflected_columns(
+    *, inspector: sa.Inspector, table_name: str
+) -> dict[str, Mapping[str, object]]:
+    return {str(column["name"]): column for column in inspector.get_columns(table_name)}
 
 
 def _validate_required_columns(
@@ -120,3 +128,57 @@ def validate_session_columns(
     )
     _require_text(columns=columns, name=ID_TOKEN_COLUMN, event=SESSION_SCHEMA_EVENT)
     logger.debug(SESSION_SCHEMA_VALIDATED_EVENT)
+
+
+def _validate_primary_key(
+    *, inspector: sa.Inspector, table_name: str, column_name: str, event: str
+) -> None:
+    constraint = inspector.get_pk_constraint(table_name)
+    if constraint["constrained_columns"] != [column_name]:
+        reject_migration_schema(event=event, detail=f"{column_name} is not the sole primary key")
+    expected_name = f"{table_name}{POSTGRES_PRIMARY_KEY_SUFFIX}"
+    actual_name = constraint["name"]
+    if inspector.bind.dialect.name == POSTGRESQL_DIALECT_NAME and actual_name != expected_name:
+        reject_migration_schema(
+            event=event,
+            detail=(
+                f"primary key constraint {actual_name!r} on {table_name} "
+                f"must be named {expected_name!r}"
+            ),
+        )
+
+
+def _validate_index_contract(
+    *,
+    inspector: sa.Inspector,
+    table_name: str,
+    primary_key_column: str,
+    event: str,
+) -> None:
+    """Allow only the primary-key index on the sessions table."""
+    for index in inspector.get_indexes(table_name):
+        columns = index["column_names"]
+        if index.get("unique") and columns == [primary_key_column]:
+            continue
+        reject_migration_schema(
+            event=event,
+            detail=(f"unexpected index {index['name']!r} on {table_name} with columns {columns!r}"),
+        )
+
+
+def validate_existing_session_schema(*, inspector: sa.Inspector) -> None:
+    """Accept an existing sessions table only when its full contract matches."""
+    columns = _reflected_columns(inspector=inspector, table_name=SESSIONS_TABLE_NAME)
+    validate_session_columns(columns=columns, dialect_name=inspector.bind.dialect.name)
+    _validate_primary_key(
+        inspector=inspector,
+        table_name=SESSIONS_TABLE_NAME,
+        column_name=SESSION_ID_COLUMN,
+        event=SESSION_SCHEMA_EVENT,
+    )
+    _validate_index_contract(
+        inspector=inspector,
+        table_name=SESSIONS_TABLE_NAME,
+        primary_key_column=SESSION_ID_COLUMN,
+        event=SESSION_SCHEMA_EVENT,
+    )
