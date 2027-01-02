@@ -9,6 +9,7 @@ from petrichor.models.auth import (
     SESSION_TTL_SECONDS,
     AuthSettings,
     BrowserBinding,
+    BrowserBindingHash,
     ClientId,
     ClientSecret,
     CodeVerifier,
@@ -22,6 +23,8 @@ from petrichor.models.auth import (
     ReturnTo,
     SessionId,
     State,
+    StateHash,
+    StoredPendingLogin,
     Subject,
     WebSession,
 )
@@ -35,6 +38,18 @@ def _pending_login() -> PendingLogin:
         browser_binding=BrowserBinding("browser-binding-sentinel"),
         nonce=Nonce("nonce-sentinel"),
         code_verifier=CodeVerifier("verifier-sentinel"),
+        return_to=ReturnTo("/ui/"),
+        created_at=NOW,
+        expires_at=NOW + timedelta(minutes=10),
+    )
+
+
+def _stored_pending_login() -> StoredPendingLogin:
+    return StoredPendingLogin(
+        state_hash=StateHash("state-hash-sentinel"),
+        browser_binding_hash=BrowserBindingHash("browser-binding-hash-sentinel"),
+        nonce=Nonce("stored-nonce-sentinel"),
+        code_verifier=CodeVerifier("stored-verifier-sentinel"),
         return_to=ReturnTo("/ui/"),
         created_at=NOW,
         expires_at=NOW + timedelta(minutes=10),
@@ -107,3 +122,39 @@ def test_pending_login_rejects_invalid_timestamps(
     """Naive, zero-length, and negative-lifetime transactions fail at creation."""
     with pytest.raises(InvalidPendingLoginError):
         replace(_pending_login(), created_at=created_at, expires_at=expires_at)
+
+
+def test_stored_pending_login_repr_masks_authorization_secrets() -> None:
+    """At-rest hashes and bearer material never appear in the stored repr."""
+    stored = _stored_pending_login()
+    representation = repr(stored)
+    assert all(
+        value not in representation
+        for value in (
+            "state-hash-sentinel",
+            "browser-binding-hash-sentinel",
+            "stored-nonce-sentinel",
+            "stored-verifier-sentinel",
+        )
+    )
+    assert all(
+        field_name not in representation
+        for field_name in ("state_hash", "browser_binding_hash", "nonce", "code_verifier")
+    )
+
+
+@pytest.mark.parametrize(
+    ("created_at", "expires_at"),
+    [
+        (NOW.replace(tzinfo=None), NOW + timedelta(minutes=10)),
+        (NOW, (NOW + timedelta(minutes=10)).replace(tzinfo=None)),
+        (NOW, NOW),
+        (NOW, NOW - timedelta(seconds=1)),
+    ],
+)
+def test_stored_pending_login_rejects_invalid_timestamps(
+    created_at: datetime, expires_at: datetime
+) -> None:
+    """Stored transactions enforce the same temporal contract at creation."""
+    with pytest.raises(InvalidPendingLoginError):
+        replace(_stored_pending_login(), created_at=created_at, expires_at=expires_at)

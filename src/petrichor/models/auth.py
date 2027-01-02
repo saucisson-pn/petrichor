@@ -31,8 +31,14 @@ Subject = NewType("Subject", str)
 State = NewType("State", str)
 """The anti-CSRF state parameter of one authorization request."""
 
+StateHash = NewType("StateHash", str)
+"""The SHA-256 hash persisted instead of the bearer state value."""
+
 BrowserBinding = NewType("BrowserBinding", str)
 """The random login cookie binding one browser to one authorization transaction."""
+
+BrowserBindingHash = NewType("BrowserBindingHash", str)
+"""The SHA-256 hash persisted instead of the browser-binding cookie value."""
 
 NumericDate = NewType("NumericDate", int)
 """An OIDC NumericDate: seconds since the Unix epoch, UTC."""
@@ -188,6 +194,23 @@ class PendingLogin:
 
     def __post_init__(self) -> None:
         """Enforce aware timestamps and a positive transaction lifetime."""
+        _validate_pending_timestamps(created_at=self.created_at, expires_at=self.expires_at)
+
+
+@dataclass(frozen=True, kw_only=True)
+class StoredPendingLogin:
+    """The at-rest transaction shape: bearer state and cookie exist only as hashes."""
+
+    state_hash: StateHash = field(repr=False)
+    browser_binding_hash: BrowserBindingHash = field(repr=False)
+    nonce: Nonce = field(repr=False)
+    code_verifier: CodeVerifier = field(repr=False)
+    return_to: ReturnTo
+    created_at: datetime
+    expires_at: datetime
+
+    def __post_init__(self) -> None:
+        """Enforce the same temporal contract as the presented transaction."""
         _validate_pending_timestamps(created_at=self.created_at, expires_at=self.expires_at)
 
 
