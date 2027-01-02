@@ -1,9 +1,12 @@
 """Auth-route tests (RB-19): login/callback wiring, cookies, fail-closed 401."""
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import json
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -22,16 +25,20 @@ from petrichor.models.auth import (
     SESSION_COOKIE,
     SESSION_ID_LENGTH,
     AuthConfigurationError,
+    AuthError,
     AuthorizationCode,
     AuthSettings,
     ClientId,
     ClientSecret,
+    CodeExchangeError,
     CodeVerifier,
     DiscoveryDocument,
     DiscoveryError,
     DuplicatePendingLoginError,
+    DuplicateSessionError,
     EndpointUrl,
     IdToken,
+    InvalidSessionError,
     IssuerUrl,
     JsonWebKey,
     JwkExponent,
@@ -39,7 +46,11 @@ from petrichor.models.auth import (
     JwkSet,
     RedirectUri,
     SessionId,
+    WebSession,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import MutableMapping
 
 ISSUER = "https://auth.example"
 
@@ -126,6 +137,8 @@ class StubOidcProvider:
         self.nonce = ""
         self.tampered = False
         self.fail_discovery = False
+        self.fail_exchange = False
+        self.fail_jwks = False
 
     def discovery(self) -> DiscoveryDocument:
         """Serve the fixed discovery document or the injected provider failure."""
@@ -134,7 +147,9 @@ class StubOidcProvider:
         return _discovery_document()
 
     def jwks(self) -> JwkSet:
-        """Serve the test public key, parsed."""
+        """Serve the test public key or the injected external JWKS failure."""
+        if self.fail_jwks:
+            raise DiscoveryError("jwks sentinel")
         return JwkSet(keys=(JsonWebKey(alg="RS256", n=self._jwk_n, e=self._jwk_e),))
 
     def exchange_code(
@@ -146,8 +161,22 @@ class StubOidcProvider:
         client_id: ClientId,
         client_secret: ClientSecret,
     ) -> IdToken:
-        """Return a signed id_token bound to the nonce captured at login time."""
+        """Return a signed id_token or the injected external exchange failure."""
+        if self.fail_exchange:
+            raise CodeExchangeError("code exchange sentinel")
         return IdToken(_make_id_token(self._key, nonce=self.nonce, tampered=self.tampered))
+
+
+class FailingSessionStore(InMemoryStore):
+    """Repo-owned port fake raising a typed error from public session persistence."""
+
+    def __init__(self, *, error: AuthError) -> None:
+        super().__init__()
+        self._error = error
+
+    def save_session(self, *, session: WebSession) -> WebSession:
+        """Raise the injected domain error through the SessionStore port."""
+        raise self._error
 
 
 def _set_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,12 +189,14 @@ def _configured_client(
     *,
     monkeypatch: pytest.MonkeyPatch,
     rsa_keypair: RsaKeypair,
+    store: InMemoryStore | None = None,
 ) -> tuple[httpx.AsyncClient, InMemoryStore, StubOidcProvider]:
     key, jwk_n, jwk_e = rsa_keypair
     stub = StubOidcProvider(key=key, jwk_n=jwk_n, jwk_e=jwk_e)
     _set_auth_env(monkeypatch)
     monkeypatch.setattr(app_module, "OidcClient", lambda *, issuer, http_client: stub)
-    store = InMemoryStore()
+    if store is None:
+        store = InMemoryStore()
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app_module.create_app(store=store, ui_dir=None)),
         base_url="https://testserver",
@@ -188,6 +219,23 @@ def _assert_problem(response: httpx.Response, *, status_code: int) -> None:
     assert body["title"] == "Invalid request"
     assert body["status"] == status_code
     assert isinstance(body["detail"], str)
+
+
+def _assert_callback_rejection(
+    *,
+    response: httpx.Response,
+    logs: list[MutableMapping[str, object]],
+    status_code: int,
+    reason: str,
+) -> None:
+    """Pin both the typed response and the exact callback rejection narration."""
+    _assert_problem(response, status_code=status_code)
+    assert any(
+        entry["event"] == "auth.callback.rejected"
+        and entry["log_level"] == "warning"
+        and entry["reason"] == reason
+        for entry in logs
+    )
 
 
 def _login_query(*, client: httpx.AsyncClient, stub: StubOidcProvider) -> dict[str, list[str]]:
@@ -445,6 +493,53 @@ def test_callback_consumes_pending_login_from_another_app_instance(
     assert response.headers["location"] == "/ui/"
 
 
+def test_callback_duplicate_session_id_is_409_problem_json(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """A public store collision maps to a narrated 409 instead of escaping as 500."""
+    store = FailingSessionStore(error=DuplicateSessionError("duplicate session"))
+    client, _, stub = _configured_client(
+        monkeypatch=monkeypatch, rsa_keypair=rsa_keypair, store=store
+    )
+    query = _login_query(client=client, stub=stub)
+    with capture_logs() as logs:
+        response = _get(client=client, path=f"/v1/auth/callback?code=x&state={query['state'][0]}")
+    _assert_callback_rejection(
+        response=response, logs=logs, status_code=409, reason="duplicate_session"
+    )
+
+
+def test_callback_invalid_session_is_a_redacted_500(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """The typed store failure logs ERROR but never returns its raw message."""
+    sentinel = "invalid-session-secret-sentinel"
+    store = FailingSessionStore(error=InvalidSessionError(sentinel))
+    client, _, stub = _configured_client(
+        monkeypatch=monkeypatch, rsa_keypair=rsa_keypair, store=store
+    )
+    query = _login_query(client=client, stub=stub)
+    with capture_logs() as logs:
+        response = _get(client=client, path=f"/v1/auth/callback?code=x&state={query['state'][0]}")
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert response.json() == {
+        "type": "about:blank",
+        "title": "Internal server error",
+        "status": 500,
+        "detail": "An unexpected error occurred.",
+    }
+    assert any(
+        entry["event"] == "auth.callback.failed"
+        and entry["log_level"] == "error"
+        and entry["reason"] == "invalid_session"
+        and entry["error_type"] == "InvalidSessionError"
+        for entry in logs
+    )
+    assert sentinel not in response.text
+    assert all(sentinel not in str(entry) for entry in logs)
+
+
 def test_callback_unknown_state_is_400_problem_json(
     monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
 ) -> None:
@@ -481,3 +576,105 @@ def test_callback_validation_is_redacted(
     ]
     cleared_binding = _cookie_header(response=response, name=LOGIN_BINDING_COOKIE)
     assert f"Path={LOGIN_BINDING_COOKIE_PATH}" in cleared_binding
+
+
+def test_callback_tampered_token_is_401(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """A token failing signature validation answers 401 and narrates its reason."""
+    client, _, stub = _configured_client(monkeypatch=monkeypatch, rsa_keypair=rsa_keypair)
+    query = _login_query(client=client, stub=stub)
+    stub.tampered = True
+    with capture_logs() as logs:
+        response = _get(client=client, path=f"/v1/auth/callback?code=x&state={query['state'][0]}")
+    _assert_callback_rejection(
+        response=response, logs=logs, status_code=401, reason="invalid_token"
+    )
+
+
+def test_callback_code_exchange_failure_is_400(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """The external code-exchange port failure maps to a narrated 400."""
+    client, _, stub = _configured_client(monkeypatch=monkeypatch, rsa_keypair=rsa_keypair)
+    query = _login_query(client=client, stub=stub)
+    stub.fail_exchange = True
+    with capture_logs() as logs:
+        response = _get(client=client, path=f"/v1/auth/callback?code=x&state={query['state'][0]}")
+    _assert_callback_rejection(
+        response=response, logs=logs, status_code=400, reason="code_exchange"
+    )
+
+
+def test_callback_jwks_failure_is_502(
+    monkeypatch: pytest.MonkeyPatch, rsa_keypair: RsaKeypair
+) -> None:
+    """The external JWKS port failure maps to a narrated 502."""
+    client, _, stub = _configured_client(monkeypatch=monkeypatch, rsa_keypair=rsa_keypair)
+    query = _login_query(client=client, stub=stub)
+    stub.fail_jwks = True
+    with capture_logs() as logs:
+        response = _get(client=client, path=f"/v1/auth/callback?code=x&state={query['state'][0]}")
+    _assert_callback_rejection(response=response, logs=logs, status_code=502, reason="discovery")
+
+
+def test_problem_json_error_is_rendered_by_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ProblemJsonError renders as RFC 7807 problem+json through the product app's handler.
+
+    The app under test is app_module.create_app itself: deleting or breaking
+    the handler wired there turns this test red (500 instead of 401).
+    """
+    for name in ("AUTH_ISSUER", "AUTH_CLIENT_ID", "AUTH_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(
+            app=app_module.create_app(store=InMemoryStore(), ui_dir=None)
+        ),
+        base_url="https://testserver",
+        follow_redirects=False,
+    )
+    response = _get(client=client, path="/v1/auth/login")
+    _assert_problem(response, status_code=401)
+    assert response.json() == {
+        "type": "about:blank",
+        "title": "Invalid request",
+        "status": 401,
+        "detail": "auth not configured",
+    }
+
+
+def test_unexpected_error_is_a_redacted_problem_json_response() -> None:
+    """An untyped failure returns the 500 contract without its secret or stack."""
+    application = app_module.create_app(store=InMemoryStore(), ui_dir=None)
+    sentinel = "unexpected-error-secret-sentinel"
+
+    @application.get("/v1/auth/unexpected-test-failure")
+    def unexpected_test_failure() -> None:
+        raise RuntimeError(sentinel)
+
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application, raise_app_exceptions=False),
+        base_url="https://testserver",
+        follow_redirects=False,
+    )
+    with capture_logs() as logs:
+        response = _get(client=client, path="/v1/auth/unexpected-test-failure")
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert response.json() == {
+        "type": "about:blank",
+        "title": "Internal server error",
+        "status": 500,
+        "detail": "An unexpected error occurred.",
+    }
+    assert any(
+        entry["event"] == "app.request.failed"
+        and entry["log_level"] == "error"
+        and entry["error_type"] == "RuntimeError"
+        and entry["method"] == "GET"
+        and entry["path"] == "/v1/auth/unexpected-test-failure"
+        and entry["status_code"] == 500
+        for entry in logs
+    )
+    assert all(sentinel not in str(entry) for entry in logs)
+    assert all("Traceback" not in str(entry) for entry in logs)

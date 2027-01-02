@@ -31,11 +31,15 @@ from petrichor.models.auth import (
     BrowserBinding,
     ClientId,
     ClientSecret,
+    CodeExchangeError,
     CodeVerifier,
     DiscoveryDocument,
     DiscoveryError,
     DuplicatePendingLoginError,
+    DuplicateSessionError,
     InvalidPendingLoginError,
+    InvalidSessionError,
+    InvalidTokenError,
     IssuerUrl,
     JwkExponent,
     JwkModulus,
@@ -178,25 +182,50 @@ def _complete_login(
     now: datetime,
 ) -> WebSession:
     """Exchange the code, validate the id_token, create the server-side session."""
-    id_token = oidc_client.exchange_code(
-        code=code,
-        code_verifier=pending_login.code_verifier,
-        redirect_uri=settings.redirect_uri,
-        client_id=settings.client_id,
-        client_secret=settings.client_secret,
-    )
-    logger.debug("auth.code_exchanged")
-    jwk_n, jwk_e = _rs256_key(oidc_client)
-    claims = oidc.validate_id_token(
-        token=id_token,
-        issuer=settings.issuer,
-        client_id=settings.client_id,
-        nonce=pending_login.nonce,
-        jwk_n=jwk_n,
-        jwk_e=jwk_e,
-        now=now,
-    )
-    logger.debug("auth.token_validated")
+    try:
+        id_token = oidc_client.exchange_code(
+            code=code,
+            code_verifier=pending_login.code_verifier,
+            redirect_uri=settings.redirect_uri,
+            client_id=settings.client_id,
+            client_secret=settings.client_secret,
+        )
+        logger.debug("auth.code_exchanged")
+        jwk_n, jwk_e = _rs256_key(oidc_client)
+        claims = oidc.validate_id_token(
+            token=id_token,
+            issuer=settings.issuer,
+            client_id=settings.client_id,
+            nonce=pending_login.nonce,
+            jwk_n=jwk_n,
+            jwk_e=jwk_e,
+            now=now,
+        )
+        logger.debug("auth.token_validated")
+    except CodeExchangeError as error:
+        _route_error(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail=str(error),
+            event="auth.callback.rejected",
+            reason="code_exchange",
+            cause=error,
+        )
+    except InvalidTokenError as error:
+        _route_error(
+            status_code=HTTPStatus.UNAUTHORIZED,
+            detail=str(error),
+            event="auth.callback.rejected",
+            reason="invalid_token",
+            cause=error,
+        )
+    except DiscoveryError as error:
+        _route_error(
+            status_code=HTTPStatus.BAD_GATEWAY,
+            detail=str(error),
+            event="auth.callback.rejected",
+            reason="discovery",
+            cause=error,
+        )
     subject = claims.subject
     if subject is None:
         _route_error(
@@ -205,14 +234,29 @@ def _complete_login(
             event="auth.callback.rejected",
             reason="missing_subject",
         )
-    session = session_service.create_session(
-        store=sessions,
-        subject=subject,
-        id_token=id_token,
-        session_id=_new_session_id(),
-        csrf_token=session_service.generate_csrf_token(entropy=_csrf_bytes),
-        now=now,
-    )
+    try:
+        session = session_service.create_session(
+            store=sessions,
+            subject=subject,
+            id_token=id_token,
+            session_id=_new_session_id(),
+            csrf_token=session_service.generate_csrf_token(entropy=_csrf_bytes),
+            now=now,
+        )
+    except DuplicateSessionError as error:
+        _route_error(
+            status_code=HTTPStatus.CONFLICT,
+            detail=str(error),
+            event="auth.callback.rejected",
+            reason="duplicate_session",
+            cause=error,
+        )
+    except InvalidSessionError as error:
+        _internal_route_error(
+            event="auth.callback.failed",
+            reason="invalid_session",
+            cause=error,
+        )
     logger.debug("auth.session.created")
     return session
 

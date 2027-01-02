@@ -20,6 +20,9 @@ from petrichor.infrastructure.store.memory import create_in_memory_store
 from petrichor.infrastructure.store.postgres import create_postgres_store
 from petrichor.infrastructure.web.auth_routes import auth_settings, register_auth_routes
 from petrichor.infrastructure.web.review import (
+    INTERNAL_ERROR_DETAIL,
+    INTERNAL_ERROR_STATUS_CODE,
+    INTERNAL_ERROR_TITLE,
     ProblemJsonError,
     register_review_routes,
 )
@@ -127,6 +130,23 @@ def create_app(
         """Reject invalid input without serializing codes, state, cookies or CSRF values."""
         logger.warning(APP_REQUEST_VALIDATION_REJECTED_EVENT, reason="invalid_request")
         error = ProblemJsonError(status_code=VALIDATION_STATUS, detail=VALIDATION_DETAIL)
+        return _problem_response(request=request, exc=error)
+
+    @app.exception_handler(Exception)
+    def _unexpected_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        """Log safe failure context and render a redacted RFC 7807 response."""
+        logger.error(
+            "app.request.failed",
+            error_type=type(exc).__name__,
+            method=request.method,
+            path=request.url.path,
+            status_code=INTERNAL_ERROR_STATUS_CODE,
+        )
+        error = ProblemJsonError(
+            status_code=INTERNAL_ERROR_STATUS_CODE,
+            title=INTERNAL_ERROR_TITLE,
+            detail=INTERNAL_ERROR_DETAIL,
+        )
         return _problem_response(request=request, exc=error)
 
     if ui_dir is not None and ui_dir.is_dir():
