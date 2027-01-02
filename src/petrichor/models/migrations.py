@@ -8,6 +8,7 @@ SUBJECT_COLUMN = "subject"
 CREATED_AT_COLUMN = "created_at"
 EXPIRES_AT_COLUMN = "expires_at"
 ID_TOKEN_COLUMN = "id_token"  # noqa: S105 - column name, not a secret
+CSRF_TOKEN_COLUMN = "csrf_token"  # noqa: S105 - column name, not a secret
 POSTGRES_PRIMARY_KEY_SUFFIX = "_pkey"
 """Column names and the PostgreSQL default primary-key constraint suffix."""
 

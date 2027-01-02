@@ -15,9 +15,10 @@ from petrichor.infrastructure.store.migration_schema import (
     validate_existing_session_schema,
     validate_session_columns,
 )
-from petrichor.models.auth import SESSION_ID_LENGTH, SUBJECT_LENGTH
+from petrichor.models.auth import CSRF_TOKEN_LENGTH, SESSION_ID_LENGTH, SUBJECT_LENGTH
 from petrichor.models.migrations import (
     CREATED_AT_COLUMN,
+    CSRF_TOKEN_COLUMN,
     EXPIRES_AT_COLUMN,
     ID_TOKEN_COLUMN,
     POSTGRES_PRIMARY_KEY_SUFFIX,
@@ -338,5 +339,102 @@ def test_session_column_validation_rejects_each_divergent_type(
         entry["event"] == "migration.sessions.rejected"
         and entry["log_level"] == "warning"
         and entry["reason"] == reason
+        for entry in logs
+    )
+
+
+def test_csrf_migration_rejects_a_missing_sessions_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0003 fails typed and narrated when its required 0002 table is absent."""
+    database = tmp_path / "migrations.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{database}")
+    config = Config(str(INI))
+    command.upgrade(config, "0001_create_review_verdicts")
+    command.stamp(config, "0002_create_sessions")
+    with (
+        capture_logs() as logs,
+        pytest.raises(MigrationSchemaError, match="sessions table must exist"),
+    ):
+        command.upgrade(config, "head")
+    assert any(
+        entry["event"] == "migration.session_csrf.rejected"
+        and entry["log_level"] == "warning"
+        and entry["reason"] == "sessions table must exist before the CSRF expansion"
+        for entry in logs
+    )
+
+
+def test_csrf_migration_expands_without_deleting_legacy_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0003 adds a nullable column and preserves the old row across a re-run."""
+    database = tmp_path / "migrations.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{database}")
+    config = Config(str(INI))
+    command.upgrade(config, "0002_create_sessions")
+    _insert_legacy_session(database=database)
+    with capture_logs() as logs:
+        command.upgrade(config, "head")
+    assert any(
+        entry["event"] == "migration.session_csrf.added" and entry["log_level"] == "debug"
+        for entry in logs
+    )
+    command.stamp(config, "0002_create_sessions")
+    with capture_logs() as logs:
+        command.upgrade(config, "head")
+    assert any(
+        entry["event"] == "migration.session_csrf.exists" and entry["log_level"] == "debug"
+        for entry in logs
+    )
+    engine = create_engine(f"sqlite:///{database}")
+    try:
+        columns = {column["name"]: column for column in inspect(engine).get_columns("sessions")}
+        assert columns["csrf_token"]["nullable"] is True
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text("SELECT session_id, id_token, csrf_token FROM sessions")
+            ).all()
+        assert rows == [(SESSION_ROW["session_id"], SESSION_ROW["id_token"], None)]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("column_definition", "expected_nullability"),
+    [
+        (f"{CSRF_TOKEN_COLUMN} VARCHAR(1) NULL", "nullable=True"),
+        (
+            f"{CSRF_TOKEN_COLUMN} VARCHAR({CSRF_TOKEN_LENGTH}) NOT NULL DEFAULT ''",
+            "nullable=False",
+        ),
+    ],
+)
+def test_csrf_migration_rejects_a_divergent_existing_token_column(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    column_definition: str,
+    expected_nullability: str,
+) -> None:
+    """An existing token column must have the approved type, length and nullability."""
+    database = tmp_path / "migrations.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{database}")
+    config = Config(str(INI))
+    command.upgrade(config, "0002_create_sessions")
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        connection.execute(text(f"ALTER TABLE sessions ADD COLUMN {column_definition}"))
+    engine.dispose()
+    expected = f"{CSRF_TOKEN_COLUMN} must be nullable String({CSRF_TOKEN_LENGTH})"
+    with (
+        capture_logs() as logs,
+        pytest.raises(MigrationSchemaError, match=re.escape(expected)),
+    ):
+        command.upgrade(config, "head")
+    assert any(
+        entry["event"] == "migration.session_csrf.rejected"
+        and entry["log_level"] == "warning"
+        and expected in entry["reason"]
+        and expected_nullability in entry["reason"]
         for entry in logs
     )
