@@ -13,11 +13,13 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from fastapi import APIRouter
+from fastapi.routing import APIRoute
 from structlog.testing import capture_logs
 
 from petrichor.infrastructure.store.memory import InMemoryStore
 from petrichor.infrastructure.web import app as app_module
-from petrichor.infrastructure.web.auth_routes import auth_settings
+from petrichor.infrastructure.web.auth_routes import auth_settings, register_auth_routes
 from petrichor.models.auth import (
     LOGIN_BINDING_COOKIE,
     LOGIN_BINDING_COOKIE_PATH,
@@ -678,3 +680,32 @@ def test_unexpected_error_is_a_redacted_problem_json_response() -> None:
     )
     assert all(sentinel not in str(entry) for entry in logs)
     assert all("Traceback" not in str(entry) for entry in logs)
+
+
+def test_routes_register_on_bare_router() -> None:
+    """register_auth_routes attaches the login endpoints with truthful methods."""
+    router = APIRouter(prefix="/v1")
+    store = InMemoryStore()
+    register_auth_routes(router, sessions=store, pending=store)
+    methods = {route.path: route.methods for route in router.routes if isinstance(route, APIRoute)}
+    assert methods["/v1/auth/login"] == {"GET"}
+    assert methods["/v1/auth/callback"] == {"GET"}
+
+
+def test_openapi_schema_exposes_the_documented_auth_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The generated schema names login/callback and the browser-binding cookie."""
+    _set_auth_env(monkeypatch)
+    application = app_module.create_app(store=InMemoryStore(), ui_dir=None)
+    schema = application.openapi()
+    assert set(schema["paths"]["/v1/auth/login"]) == {"get"}
+    assert set(schema["paths"]["/v1/auth/callback"]) == {"get"}
+    assert "/v1/auth/csrf" not in schema["paths"]
+    assert "/v1/auth/logout" not in schema["paths"]
+    callback = schema["paths"]["/v1/auth/callback"]["get"]
+    assert "422" in callback["responses"]
+    assert any(
+        parameter["name"] == LOGIN_BINDING_COOKIE and parameter["in"] == "cookie"
+        for parameter in callback["parameters"]
+    )

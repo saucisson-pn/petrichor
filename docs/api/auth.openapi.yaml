@@ -1,0 +1,89 @@
+openapi: 3.1.0
+info:
+  title: Petrichor authentication API
+  version: 1.0.0
+paths:
+  /v1/auth/login:
+    get:
+      summary: Start Authorization Code + PKCE login
+      responses:
+        "303":
+          description: Redirect to the issuer authorization endpoint
+          headers:
+            Set-Cookie:
+              description: HttpOnly, Secure, SameSite=Lax browser-binding cookie scoped to /v1/auth
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "500":
+          $ref: "#/components/responses/Problem"
+        "502":
+          $ref: "#/components/responses/Problem"
+  /v1/auth/callback:
+    get:
+      summary: Complete login and create a server-side session
+      parameters:
+        - name: code
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/LoginBindingCookie"
+      responses:
+        "303":
+          description: Redirect to the local UI and set the session cookie
+          headers:
+            Set-Cookie:
+              description: Sets the session cookie and clears the browser-binding cookie
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/Problem"
+        "401":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "500":
+          $ref: "#/components/responses/Problem"
+        "502":
+          $ref: "#/components/responses/Problem"
+components:
+  parameters:
+    LoginBindingCookie:
+      name: petrichor-login-binding
+      in: cookie
+      required: false
+      description: Required to consume the pending login; a missing or mismatched binding receives 400
+      schema:
+        type: string
+  responses:
+    Problem:
+      description: Typed error payload
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type:
+          type: string
+          example: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
