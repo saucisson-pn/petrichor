@@ -1,4 +1,4 @@
-"""OIDC provider adapter (RB-19): discovery over HTTP.
+"""OIDC provider adapter (RB-19): discovery, JWKS and code exchange over HTTP.
 
 External JSON is parsed into domain types at this boundary
 (parse-don't-validate): no raw dict and no cast corridor crosses the port.
@@ -12,15 +12,28 @@ import httpx
 import structlog
 
 from petrichor.models.auth import (
+    JWT_ALGORITHM,
     AuthError,
+    AuthorizationCode,
+    ClientId,
+    ClientSecret,
+    CodeExchangeError,
+    CodeVerifier,
     DiscoveryDocument,
     DiscoveryError,
     DiscoveryUrl,
     EndpointUrl,
+    IdToken,
     IssuerUrl,
+    JsonWebKey,
+    JwkExponent,
+    JwkModulus,
+    JwkSet,
+    RedirectUri,
 )
 
 WELL_KNOWN = "/.well-known/openid-configuration"
+
 HTTP_TIMEOUT_SECONDS = 10.0
 """Timeout for IdP HTTP calls (discovery, JWKS, token endpoint)."""
 
@@ -98,7 +111,7 @@ def _get_str(*, document: dict[str, object], key: str, what: str, event: str) ->
 
 
 class OidcClient:
-    """Talks to the IdP discovery document."""
+    """Talks to the IdP: discovery document, JWKS, token endpoint."""
 
     def __init__(self, *, issuer: IssuerUrl, http_client: httpx.Client) -> None:
         """Bind the client to an issuer; the HTTP client is injected (composition root)."""
@@ -183,3 +196,122 @@ class OidcClient:
         else:
             logger.debug("oidc.discovery.cached")
         return self._discovery
+
+    def jwks(self) -> JwkSet:
+        """Fetch the JWKS from the discovery's jwks_uri, parsed at the boundary."""
+        uri = self.discovery().jwks_uri
+        try:
+            response = self._http.get(uri)
+            response.raise_for_status()
+        except httpx.HTTPError as error:
+            _auth_failure(
+                error_type=DiscoveryError,
+                event="oidc.jwks.rejected",
+                reason="http_error",
+                detail=f"jwks fetch failed: {error}",
+                cause=error,
+            )
+        raw = _parse_json_object(
+            text=response.text, what="JWKS", error=DiscoveryError, event="oidc.jwks.rejected"
+        )
+        raw_keys = raw.get("keys")
+        if not isinstance(raw_keys, list):
+            _auth_failure(
+                error_type=DiscoveryError,
+                event="oidc.jwks.rejected",
+                reason="missing_keys",
+                detail="JWKS: missing or non-list field 'keys'",
+            )
+        keys: list[JsonWebKey] = []
+        for entry in raw_keys:
+            if not isinstance(entry, dict):
+                _auth_failure(
+                    error_type=DiscoveryError,
+                    event="oidc.jwks.rejected",
+                    reason="invalid_key_entry",
+                    detail="JWKS: key entry is not an object",
+                )
+            algorithm = entry.get("alg")
+            if algorithm is None:
+                _auth_failure(
+                    error_type=DiscoveryError,
+                    event="oidc.jwks.rejected",
+                    reason="invalid_rsa_key",
+                    detail="JWKS: key entry misses the alg required by this RS256 adapter",
+                )
+            if algorithm != JWT_ALGORITHM:
+                continue
+            modulus = entry.get("n")
+            exponent = entry.get("e")
+            if not isinstance(modulus, str) or not isinstance(exponent, str):
+                _auth_failure(
+                    error_type=DiscoveryError,
+                    event="oidc.jwks.rejected",
+                    reason="invalid_rsa_key",
+                    detail="JWKS: RS256 key entry misses string n/e",
+                )
+            keys.append(
+                JsonWebKey(
+                    alg=JWT_ALGORITHM,
+                    n=JwkModulus(modulus),
+                    e=JwkExponent(exponent),
+                )
+            )
+        if not keys:
+            _auth_failure(
+                error_type=DiscoveryError,
+                event="oidc.jwks.rejected",
+                reason="missing_keys",
+                detail="JWKS: no usable RS256 key",
+            )
+        logger.debug("oidc.jwks.fetched", key_count=len(keys))
+        return JwkSet(keys=tuple(keys))
+
+    def exchange_code(
+        self,
+        *,
+        code: AuthorizationCode,
+        code_verifier: CodeVerifier,
+        redirect_uri: RedirectUri,
+        client_id: ClientId,
+        client_secret: ClientSecret,
+    ) -> IdToken:
+        """Exchange the authorization code at the token endpoint; return the parsed id_token."""
+        token_endpoint = self.discovery().token_endpoint
+        try:
+            response = self._http.post(
+                token_endpoint,
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "code_verifier": code_verifier,
+                },
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as error:
+            _auth_failure(
+                error_type=CodeExchangeError,
+                event="oidc.code_exchange.rejected",
+                reason="http_error",
+                detail=f"code exchange failed: {error}",
+                cause=error,
+            )
+        raw = _parse_json_object(
+            text=response.text,
+            what="token response",
+            error=CodeExchangeError,
+            event="oidc.code_exchange.rejected",
+        )
+        raw_id_token = raw.get("id_token")
+        if not isinstance(raw_id_token, str):
+            _auth_failure(
+                error_type=CodeExchangeError,
+                event="oidc.code_exchange.rejected",
+                reason="missing_id_token",
+                detail="token response carries no string id_token",
+            )
+        logger.debug("oidc.code_exchanged")
+        return IdToken(raw_id_token)
