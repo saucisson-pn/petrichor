@@ -11,19 +11,35 @@ from sqlalchemy import create_engine, inspect, text
 from structlog.testing import capture_logs
 
 from petrichor.infrastructure.store.migration_schema import (
+    PENDING_LOGIN_EXPIRY_CHECK,
+    PENDING_LOGIN_EXPIRY_INDEX,
     POSTGRESQL_DIALECT_NAME,
     validate_existing_session_schema,
+    validate_pending_login_columns,
     validate_session_columns,
 )
-from petrichor.models.auth import CSRF_TOKEN_LENGTH, SESSION_ID_LENGTH, SUBJECT_LENGTH
+from petrichor.models.auth import (
+    BROWSER_BINDING_HASH_LENGTH,
+    CSRF_TOKEN_LENGTH,
+    NONCE_LENGTH,
+    PKCE_VERIFIER_LENGTH,
+    SESSION_ID_LENGTH,
+    STATE_HASH_LENGTH,
+    SUBJECT_LENGTH,
+)
 from petrichor.models.migrations import (
+    BROWSER_BINDING_HASH_COLUMN,
+    CODE_VERIFIER_COLUMN,
     CREATED_AT_COLUMN,
     CSRF_TOKEN_COLUMN,
     EXPIRES_AT_COLUMN,
     ID_TOKEN_COLUMN,
+    NONCE_COLUMN,
     POSTGRES_PRIMARY_KEY_SUFFIX,
+    RETURN_TO_COLUMN,
     SESSION_ID_COLUMN,
     SESSIONS_TABLE_NAME,
+    STATE_HASH_COLUMN,
     SUBJECT_COLUMN,
     MigrationSchemaError,
 )
@@ -36,6 +52,15 @@ SESSION_ROW = {
     "expires_at": "2026-12-06 20:00:00+00:00",
     "id_token": "id-token-that-must-survive",
 }
+PENDING_LOGIN_ROW = {
+    "state_hash": "a" * STATE_HASH_LENGTH,
+    "browser_binding_hash": "b" * BROWSER_BINDING_HASH_LENGTH,
+    "nonce": "n" * NONCE_LENGTH,
+    "code_verifier": "v" * PKCE_VERIFIER_LENGTH,
+    "return_to": "/ui/",
+    "created_at": "2026-12-06 12:00:00+00:00",
+    "expires_at": "2026-12-06 12:10:00+00:00",
+}
 
 
 def _valid_session_columns() -> dict[str, dict[str, object]]:
@@ -45,6 +70,24 @@ def _valid_session_columns() -> dict[str, dict[str, object]]:
         CREATED_AT_COLUMN: {"type": sa.DateTime(timezone=True), "nullable": False},
         EXPIRES_AT_COLUMN: {"type": sa.DateTime(timezone=True), "nullable": False},
         ID_TOKEN_COLUMN: {"type": sa.Text(), "nullable": False},
+    }
+
+
+def _valid_pending_login_columns() -> dict[str, dict[str, object]]:
+    return {
+        STATE_HASH_COLUMN: {"type": sa.String(STATE_HASH_LENGTH), "nullable": False},
+        BROWSER_BINDING_HASH_COLUMN: {
+            "type": sa.String(BROWSER_BINDING_HASH_LENGTH),
+            "nullable": False,
+        },
+        NONCE_COLUMN: {"type": sa.String(NONCE_LENGTH), "nullable": False},
+        CODE_VERIFIER_COLUMN: {
+            "type": sa.String(PKCE_VERIFIER_LENGTH),
+            "nullable": False,
+        },
+        RETURN_TO_COLUMN: {"type": sa.Text(), "nullable": False},
+        CREATED_AT_COLUMN: {"type": sa.DateTime(timezone=True), "nullable": False},
+        EXPIRES_AT_COLUMN: {"type": sa.DateTime(timezone=True), "nullable": False},
     }
 
 
@@ -436,5 +479,230 @@ def test_csrf_migration_rejects_a_divergent_existing_token_column(
         and entry["log_level"] == "warning"
         and expected in entry["reason"]
         and expected_nullability in entry["reason"]
+        for entry in logs
+    )
+
+
+def _insert_pending_login(*, database: Path) -> None:
+    engine = create_engine(f"sqlite:///{database}")
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO pending_logins "
+                    "(state_hash, browser_binding_hash, nonce, code_verifier, "
+                    "return_to, created_at, expires_at) "
+                    "VALUES "
+                    "(:state_hash, :browser_binding_hash, :nonce, :code_verifier, "
+                    ":return_to, :created_at, :expires_at)"
+                ),
+                PENDING_LOGIN_ROW,
+            )
+    finally:
+        engine.dispose()
+
+
+def test_pending_login_migration_rerun_preserves_rows_and_safeguards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0004 is a data-preserving no-op with its PK, check, and index intact."""
+    database = tmp_path / "pending-logins.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{database}")
+    config = Config(str(INI))
+    with capture_logs() as created_logs:
+        command.upgrade(config, "head")
+    assert ("migration.pending_logins.created", "debug") in {
+        (entry["event"], entry["log_level"]) for entry in created_logs
+    }
+    _insert_pending_login(database=database)
+    command.stamp(config, "0003_add_session_csrf_token")
+    with capture_logs() as logs:
+        command.upgrade(config, "head")
+    assert any(
+        entry["event"] == "migration.pending_logins.exists" and entry["log_level"] == "debug"
+        for entry in logs
+    )
+    engine = create_engine(f"sqlite:///{database}")
+    try:
+        inspector = inspect(engine)
+        primary_key = inspector.get_pk_constraint("pending_logins")
+        assert primary_key["constrained_columns"] == [STATE_HASH_COLUMN]
+        checks = inspector.get_check_constraints("pending_logins")
+        assert PENDING_LOGIN_EXPIRY_CHECK in {check["name"] for check in checks}
+        indexes = inspector.get_indexes("pending_logins")
+        assert PENDING_LOGIN_EXPIRY_INDEX in {index["name"] for index in indexes}
+        columns = {column["name"]: column for column in inspector.get_columns("pending_logins")}
+        assert all(not column["nullable"] for column in columns.values())
+        with engine.connect() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT state_hash, browser_binding_hash, nonce, code_verifier, "
+                    "return_to, created_at, expires_at FROM pending_logins"
+                )
+            ).one()
+        assert row == tuple(PENDING_LOGIN_ROW.values())
+    finally:
+        engine.dispose()
+
+
+def test_pending_login_column_validation_accepts_the_complete_contract() -> None:
+    """The direct PostgreSQL type oracle accepts and narrates every column."""
+    with capture_logs() as logs:
+        validate_pending_login_columns(
+            columns=_valid_pending_login_columns(), dialect_name=POSTGRESQL_DIALECT_NAME
+        )
+    assert any(
+        entry["event"] == "migration.pending_logins.validated" and entry["log_level"] == "debug"
+        for entry in logs
+    )
+
+
+@pytest.mark.parametrize(
+    ("column_name", "column_type", "reason"),
+    [
+        (STATE_HASH_COLUMN, sa.String(1), "state_hash has the wrong type or length"),
+        (
+            BROWSER_BINDING_HASH_COLUMN,
+            sa.String(1),
+            "browser_binding_hash has the wrong type or length",
+        ),
+        (NONCE_COLUMN, sa.String(1), "nonce has the wrong type or length"),
+        (
+            CODE_VERIFIER_COLUMN,
+            sa.String(1),
+            "code_verifier has the wrong type or length",
+        ),
+        (RETURN_TO_COLUMN, sa.String(64), "return_to is not text"),
+        (
+            CREATED_AT_COLUMN,
+            sa.DateTime(timezone=False),
+            "created_at is not a timezone-aware datetime",
+        ),
+        (
+            EXPIRES_AT_COLUMN,
+            sa.DateTime(timezone=False),
+            "expires_at is not a timezone-aware datetime",
+        ),
+    ],
+)
+def test_pending_login_column_validation_rejects_each_divergent_type(
+    column_name: str, column_type: object, reason: str
+) -> None:
+    """Every pending-login type guard has a direct failing assertion."""
+    columns = _valid_pending_login_columns()
+    columns[column_name] = {"type": column_type, "nullable": False}
+    with (
+        capture_logs() as logs,
+        pytest.raises(MigrationSchemaError, match=re.escape(reason)),
+    ):
+        validate_pending_login_columns(columns=columns, dialect_name=POSTGRESQL_DIALECT_NAME)
+    assert any(
+        entry["event"] == "migration.pending_logins.rejected"
+        and entry["log_level"] == "warning"
+        and entry["reason"] == reason
+        for entry in logs
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutation", "reason"),
+    [
+        ("missing", "missing columns: ['nonce']"),
+        ("missing_browser", "missing columns: ['browser_binding_hash']"),
+        ("nullable", "a required column is nullable"),
+    ],
+)
+def test_pending_login_column_validation_rejects_missing_and_nullable(
+    mutation: str, reason: str
+) -> None:
+    """The pending-login required set and nullability are executable contracts."""
+    columns = _valid_pending_login_columns()
+    if mutation == "missing":
+        del columns[NONCE_COLUMN]
+    elif mutation == "missing_browser":
+        del columns[BROWSER_BINDING_HASH_COLUMN]
+    else:
+        columns[NONCE_COLUMN]["nullable"] = True
+    with (
+        capture_logs() as logs,
+        pytest.raises(MigrationSchemaError, match=re.escape(reason)),
+    ):
+        validate_pending_login_columns(columns=columns, dialect_name=POSTGRESQL_DIALECT_NAME)
+    assert any(
+        entry["event"] == "migration.pending_logins.rejected"
+        and entry["log_level"] == "warning"
+        and entry["reason"] == reason
+        for entry in logs
+    )
+
+
+@pytest.mark.parametrize(
+    ("divergence", "reason"),
+    [
+        ("primary_key", "state_hash is not the sole primary key"),
+        ("check", "expiry order check is missing"),
+        ("index", "expiry index is missing"),
+        ("wrong_check", "expiry order check has the wrong definition"),
+        ("wrong_index", "expiry index has the wrong definition"),
+        (
+            "unique_nonce",
+            "unexpected index 'pending_logins_nonce_key' on pending_logins with columns ['nonce']",
+        ),
+    ],
+)
+def test_pending_login_migration_rejects_divergent_safeguards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    divergence: str,
+    reason: str,
+) -> None:
+    """Missing and incorrectly defined persistence safeguards all fail closed."""
+    database = tmp_path / "divergent-pending-logins.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{database}")
+    config = Config(str(INI))
+    primary_key = "" if divergence == "primary_key" else "PRIMARY KEY"
+    operator = "<" if divergence == "wrong_check" else ">"
+    check = (
+        ""
+        if divergence == "check"
+        else f", CONSTRAINT {PENDING_LOGIN_EXPIRY_CHECK} CHECK (expires_at {operator} created_at)"
+    )
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE pending_logins ("
+                f"state_hash VARCHAR(64) NOT NULL {primary_key}, "
+                "browser_binding_hash VARCHAR(64) NOT NULL, "
+                "nonce VARCHAR(43) NOT NULL, "
+                "code_verifier VARCHAR(43) NOT NULL, "
+                "return_to TEXT NOT NULL, "
+                "created_at DATETIME NOT NULL, "
+                "expires_at DATETIME NOT NULL"
+                f"{check})"
+            )
+        )
+        if divergence != "index":
+            index_column = "nonce" if divergence == "wrong_index" else "expires_at"
+            connection.execute(
+                text(
+                    f"CREATE INDEX {PENDING_LOGIN_EXPIRY_INDEX} ON pending_logins ({index_column})"
+                )
+            )
+        if divergence == "unique_nonce":
+            connection.execute(
+                text("CREATE UNIQUE INDEX pending_logins_nonce_key ON pending_logins (nonce)")
+            )
+    engine.dispose()
+    command.stamp(config, "0003_add_session_csrf_token")
+    with (
+        capture_logs() as logs,
+        pytest.raises(MigrationSchemaError, match=re.escape(reason)),
+    ):
+        command.upgrade(config, "head")
+    assert any(
+        entry["event"] == "migration.pending_logins.rejected"
+        and entry["log_level"] == "warning"
+        and entry["reason"] == reason
         for entry in logs
     )

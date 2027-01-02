@@ -7,14 +7,27 @@ from typing import TYPE_CHECKING, NoReturn
 import sqlalchemy as sa
 import structlog
 
-from petrichor.models.auth import SESSION_ID_LENGTH, SUBJECT_LENGTH
+from petrichor.models.auth import (
+    BROWSER_BINDING_HASH_LENGTH,
+    NONCE_LENGTH,
+    PKCE_VERIFIER_LENGTH,
+    SESSION_ID_LENGTH,
+    STATE_HASH_LENGTH,
+    SUBJECT_LENGTH,
+)
 from petrichor.models.migrations import (
+    BROWSER_BINDING_HASH_COLUMN,
+    CODE_VERIFIER_COLUMN,
     CREATED_AT_COLUMN,
     EXPIRES_AT_COLUMN,
     ID_TOKEN_COLUMN,
+    NONCE_COLUMN,
+    PENDING_LOGINS_TABLE_NAME,
     POSTGRES_PRIMARY_KEY_SUFFIX,
+    RETURN_TO_COLUMN,
     SESSION_ID_COLUMN,
     SESSIONS_TABLE_NAME,
+    STATE_HASH_COLUMN,
     SUBJECT_COLUMN,
     MigrationSchemaError,
 )
@@ -24,8 +37,13 @@ if TYPE_CHECKING:
 
 SESSION_SCHEMA_EVENT = "migration.sessions.rejected"
 SESSION_SCHEMA_VALIDATED_EVENT = "migration.sessions.validated"
+PENDING_LOGIN_SCHEMA_EVENT = "migration.pending_logins.rejected"
+PENDING_LOGIN_SCHEMA_VALIDATED_EVENT = "migration.pending_logins.validated"
 SQLITE_DIALECT_NAME = "sqlite"
 POSTGRESQL_DIALECT_NAME = "postgresql"
+PENDING_LOGIN_EXPIRY_CHECK = "pending_logins_expiry_order"
+PENDING_LOGIN_EXPIRY_INDEX = "pending_logins_expiry"
+
 SESSION_COLUMNS = frozenset(
     {
         SESSION_ID_COLUMN,
@@ -33,6 +51,17 @@ SESSION_COLUMNS = frozenset(
         CREATED_AT_COLUMN,
         EXPIRES_AT_COLUMN,
         ID_TOKEN_COLUMN,
+    }
+)
+PENDING_LOGIN_COLUMNS = frozenset(
+    {
+        STATE_HASH_COLUMN,
+        BROWSER_BINDING_HASH_COLUMN,
+        NONCE_COLUMN,
+        CODE_VERIFIER_COLUMN,
+        RETURN_TO_COLUMN,
+        CREATED_AT_COLUMN,
+        EXPIRES_AT_COLUMN,
     }
 )
 
@@ -154,15 +183,51 @@ def _validate_index_contract(
     table_name: str,
     primary_key_column: str,
     event: str,
+    expected_name: str | None = None,
+    expected_column: str | None = None,
 ) -> None:
-    """Allow only the primary-key index on the sessions table."""
+    """Allow only the primary-key index and one explicitly defined expiry index."""
+    found_expected = expected_name is None
     for index in inspector.get_indexes(table_name):
         columns = index["column_names"]
         if index.get("unique") and columns == [primary_key_column]:
             continue
+        if expected_name is not None and index["name"] == expected_name:
+            if columns != [expected_column] or index.get("unique"):
+                reject_migration_schema(event=event, detail="expiry index has the wrong definition")
+            found_expected = True
+            continue
         reject_migration_schema(
             event=event,
             detail=(f"unexpected index {index['name']!r} on {table_name} with columns {columns!r}"),
+        )
+    if not found_expected:
+        reject_migration_schema(event=event, detail="expiry index is missing")
+
+
+def _normalized_expression(*, value: object) -> str:
+    return " ".join(str(value).replace("(", "").replace(")", "").split()).lower()
+
+
+def _validate_expiry_check(*, inspector: sa.Inspector) -> None:
+    checks = inspector.get_check_constraints(PENDING_LOGINS_TABLE_NAME)
+    found = False
+    for check in checks:
+        if check["name"] != PENDING_LOGIN_EXPIRY_CHECK:
+            reject_migration_schema(
+                event=PENDING_LOGIN_SCHEMA_EVENT,
+                detail=f"unexpected check on {PENDING_LOGINS_TABLE_NAME}",
+            )
+        expected = f"{EXPIRES_AT_COLUMN} > {CREATED_AT_COLUMN}"
+        if _normalized_expression(value=check["sqltext"]) != expected:
+            reject_migration_schema(
+                event=PENDING_LOGIN_SCHEMA_EVENT,
+                detail="expiry order check has the wrong definition",
+            )
+        found = True
+    if not found:
+        reject_migration_schema(
+            event=PENDING_LOGIN_SCHEMA_EVENT, detail="expiry order check is missing"
         )
 
 
@@ -181,4 +246,72 @@ def validate_existing_session_schema(*, inspector: sa.Inspector) -> None:
         table_name=SESSIONS_TABLE_NAME,
         primary_key_column=SESSION_ID_COLUMN,
         event=SESSION_SCHEMA_EVENT,
+    )
+
+
+def validate_pending_login_columns(
+    *, columns: Mapping[str, Mapping[str, object]], dialect_name: str
+) -> None:
+    """Validate every persisted pending-login type independently of Alembic."""
+    _validate_required_columns(
+        columns=columns, required=PENDING_LOGIN_COLUMNS, event=PENDING_LOGIN_SCHEMA_EVENT
+    )
+    _require_string(
+        columns=columns,
+        name=STATE_HASH_COLUMN,
+        length=STATE_HASH_LENGTH,
+        event=PENDING_LOGIN_SCHEMA_EVENT,
+    )
+    _require_string(
+        columns=columns,
+        name=BROWSER_BINDING_HASH_COLUMN,
+        length=BROWSER_BINDING_HASH_LENGTH,
+        event=PENDING_LOGIN_SCHEMA_EVENT,
+    )
+    _require_string(
+        columns=columns,
+        name=NONCE_COLUMN,
+        length=NONCE_LENGTH,
+        event=PENDING_LOGIN_SCHEMA_EVENT,
+    )
+    _require_string(
+        columns=columns,
+        name=CODE_VERIFIER_COLUMN,
+        length=PKCE_VERIFIER_LENGTH,
+        event=PENDING_LOGIN_SCHEMA_EVENT,
+    )
+    _require_text(columns=columns, name=RETURN_TO_COLUMN, event=PENDING_LOGIN_SCHEMA_EVENT)
+    _require_timezone_datetime(
+        columns=columns,
+        name=CREATED_AT_COLUMN,
+        dialect_name=dialect_name,
+        event=PENDING_LOGIN_SCHEMA_EVENT,
+    )
+    _require_timezone_datetime(
+        columns=columns,
+        name=EXPIRES_AT_COLUMN,
+        dialect_name=dialect_name,
+        event=PENDING_LOGIN_SCHEMA_EVENT,
+    )
+    logger.debug(PENDING_LOGIN_SCHEMA_VALIDATED_EVENT)
+
+
+def validate_existing_pending_login_schema(*, inspector: sa.Inspector) -> None:
+    """Accept an existing pending-login table only with every safeguard."""
+    columns = _reflected_columns(inspector=inspector, table_name=PENDING_LOGINS_TABLE_NAME)
+    validate_pending_login_columns(columns=columns, dialect_name=inspector.bind.dialect.name)
+    _validate_primary_key(
+        inspector=inspector,
+        table_name=PENDING_LOGINS_TABLE_NAME,
+        column_name=STATE_HASH_COLUMN,
+        event=PENDING_LOGIN_SCHEMA_EVENT,
+    )
+    _validate_expiry_check(inspector=inspector)
+    _validate_index_contract(
+        inspector=inspector,
+        table_name=PENDING_LOGINS_TABLE_NAME,
+        primary_key_column=STATE_HASH_COLUMN,
+        event=PENDING_LOGIN_SCHEMA_EVENT,
+        expected_name=PENDING_LOGIN_EXPIRY_INDEX,
+        expected_column=EXPIRES_AT_COLUMN,
     )
