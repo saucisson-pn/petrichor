@@ -82,7 +82,12 @@ def test_refuse_without_reason_is_422(api_port: int) -> None:
         payload={"pull_request_number": 42, "kind": "refuse", "author": "alban"},
     )
     assert status == 422
-    assert b"reason" in body
+    assert json.loads(body) == {
+        "type": "about:blank",
+        "title": "Invalid verdict",
+        "status": 422,
+        "detail": "a refuse verdict on PR #42 requires a reason",
+    }
 
 
 def test_verdict_list_is_paginated(api_port: int) -> None:
